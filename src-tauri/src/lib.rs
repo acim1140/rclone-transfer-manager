@@ -98,8 +98,8 @@ fn authenticate(name:&str)->Result<(),String>{
  tauri::async_runtime::spawn_blocking(move||{
  let raw=run_cmd(&["config","userinfo",&format!("{remote}:"),"--json"])?;
  let v:serde_json::Value=serde_json::from_str(&raw).map_err(|_|"Account identity unavailable")?;
- let get=|keys:&[&str]| keys.iter().find_map(|k|v.get(*k).and_then(|x|x.as_str())).unwrap_or("").to_string();
- Ok(serde_json::json!({"email":get(&["email","emailAddress","Email"]),"name":get(&["name","displayName","Name"])}))
+ let get=|keys:&[&str]| keys.iter().find_map(|k|v.get(*k).or_else(||v.get("user").and_then(|u|u.get(*k))).and_then(|x|x.as_str())).unwrap_or("").to_string();
+ Ok(serde_json::json!({"email":get(&["email","emailAddress","Email","EmailAddress","email_address"]),"name":get(&["name","displayName","Name","DisplayName","display_name"])}))
  }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command] async fn new_folder(remote:String,path:String,name:String)->Result<(),String>{
