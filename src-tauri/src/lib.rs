@@ -93,4 +93,22 @@ fn authenticate(name:&str)->Result<(),String>{
  #[cfg(target_os="windows")] {hidden_command("explorer.exe").arg("https://github.com/acim1140/rclone-transfer-manager").spawn().map_err(|e|e.to_string())?;Ok(())}
  #[cfg(not(target_os="windows"))] {Err("Windows only".into())}
 }
-pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account,trash_items,open_project]).run(tauri::generate_context!()).expect("Tauri application failed");}
+#[tauri::command] async fn account_info(remote:String)->Result<serde_json::Value,String>{
+ checked_remote(&remote)?;
+ tauri::async_runtime::spawn_blocking(move||{
+ let raw=run_cmd(&["config","userinfo",&format!("{remote}:"),"--json"])?;
+ let v:serde_json::Value=serde_json::from_str(&raw).map_err(|_|"Account identity unavailable")?;
+ let get=|keys:&[&str]| keys.iter().find_map(|k|v.get(*k).and_then(|x|x.as_str())).unwrap_or("").to_string();
+ Ok(serde_json::json!({"email":get(&["email","emailAddress","Email"]),"name":get(&["name","displayName","Name"])}))
+ }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command] async fn new_folder(remote:String,path:String,name:String)->Result<(),String>{
+ checked_remote(&remote)?;
+ if name.trim().is_empty()||name.contains('/')||name.contains('\\')||name=="."||name==".." {return Err("Invalid folder name".into())}
+ let target=format!("{remote}:{}",if path.is_empty(){name}else{format!("{path}/{name}")});
+ tauri::async_runtime::spawn_blocking(move||run_cmd(&["mkdir",&target]).map(|_|())).await.map_err(|e|e.to_string())?
+}
+#[tauri::command] fn focus_app(app:AppHandle)->Result<(),String>{
+ if let Some(w)=app.get_webview_window("main"){let _=w.unminimize();let _=w.show();w.set_focus().map_err(|e|e.to_string())?;} Ok(())
+}
+pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account,trash_items,open_project,account_info,new_folder,focus_app]).run(tauri::generate_context!()).expect("Tauri application failed");}
