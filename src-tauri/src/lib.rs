@@ -20,7 +20,7 @@ let child=Arc::new(Mutex::new(child));state.active.lock().map_err(|e|e.to_string
 for reader in [Box::new(BufReader::new(stderr)) as Box<dyn BufRead+Send>,Box::new(BufReader::new(stdout)) as Box<dyn BufRead+Send>]{
 let a=app.clone();thread::spawn(move||{for line in reader.lines(){if let Ok(line)=line{let _=a.emit("progress",Progress{id,line});}}});
 }
-thread::spawn(move||{let success=loop{let status=child.lock().ok().and_then(|mut c|c.try_wait().ok()).flatten();if let Some(s)=status{break s.success()}thread::sleep(Duration::from_millis(250))};let _=app.emit("finished",Finished{id,success});let st=app.state::<Transfers>();if let Ok(mut a)=st.active.lock(){a.remove(&id);}});
+thread::spawn(move||{let success=loop{let status=child.lock().ok().and_then(|mut c|c.try_wait().ok()).flatten();if let Some(s)=status{break s.success()}thread::sleep(Duration::from_millis(250))};let _=app.emit("finished",Finished{id,success});let st=app.state::<Transfers>();if let Ok(mut a)=st.active.lock(){a.remove(&id);};});
 Ok(id)
 }
 #[tauri::command] fn cancel(state:State<'_,Transfers>,id:u64)->Result<(),String>{let c=state.active.lock().map_err(|e|e.to_string())?.get(&id).cloned().ok_or("Transfer not running")?;let mut child=c.lock().map_err(|e|e.to_string())?;child.kill().map_err(|e|e.to_string())}
