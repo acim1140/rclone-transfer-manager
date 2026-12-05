@@ -1,0 +1,36 @@
+use std::{collections::HashMap,io::{BufRead,BufReader},process::{Command,Child,Stdio},sync::{Arc,Mutex},thread,time::Duration};
+use serde::Serialize;
+use tauri::{AppHandle,Emitter,Manager,State};
+struct Transfers { active:Mutex<HashMap<u64,Arc<Mutex<Child>>>>,next:Mutex<u64> }
+#[derive(Clone,Serialize)] struct Progress { id:u64,line:String }
+#[derive(Clone,Serialize)] struct Finished { id:u64,success:bool }
+fn run_cmd(args:&[&str])->Result<String,String>{let out=Command::new("rclone").args(args).output().map_err(|e|format!("Cannot start rclone: {e}"))?;if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).to_string())}Ok(String::from_utf8_lossy(&out.stdout).to_string())}
+fn checked_remote(r:&str)->Result<(),String>{if r.is_empty()||!r.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c=='-'||c==' '){return Err("Invalid remote name".into())}Ok(())}
+#[tauri::command] fn version()->Result<String,String>{run_cmd(&["version"]).map(|x|x.lines().next().unwrap_or("").to_string())}
+#[tauri::command] fn remotes()->Result<Vec<String>,String>{run_cmd(&["listremotes"]).map(|x|x.lines().map(|s|s.trim_end_matches(':').to_string()).filter(|s|!s.is_empty()).collect())}
+#[tauri::command] fn browse(remote:String,path:String)->Result<serde_json::Value,String>{checked_remote(&remote)?;let s=run_cmd(&["lsjson","--max-depth","1",&format!("{remote}:{path}")])?;serde_json::from_str(&s).map_err(|e|e.to_string())}
+#[tauri::command] fn quota(remote:String)->Result<serde_json::Value,String>{checked_remote(&remote)?;let s=run_cmd(&["about",&format!("{remote}:"),"--json"])?;serde_json::from_str(&s).map_err(|e|e.to_string())}
+#[tauri::command] fn transfer(app:AppHandle,state:State<'_,Transfers>,source:String,destination:String,chunk:String,parallel:u8)->Result<u64,String>{
+if source.trim().is_empty()||destination.trim().is_empty(){return Err("Source and destination are required".into())}
+if !["16M","32M","64M","128M","256M"].contains(&chunk.as_str()) || !(1..=16).contains(&parallel){return Err("Invalid transfer settings".into())}
+let id={let mut n=state.next.lock().map_err(|e|e.to_string())?;*n+=1;*n};
+let mut child=Command::new("rclone").args(["copy",&source,&destination,"--stats","1s","--stats-one-line","--stats-log-level","NOTICE","--log-level","NOTICE","--drive-chunk-size",&chunk,"--transfers",&parallel.to_string(),"--checkers","8","--retries","5"]).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+let stderr=child.stderr.take().ok_or("Cannot capture process log")?;let stdout=child.stdout.take().ok_or("Cannot capture process output")?;
+let child=Arc::new(Mutex::new(child));state.active.lock().map_err(|e|e.to_string())?.insert(id,child.clone());
+for reader in [Box::new(BufReader::new(stderr)) as Box<dyn BufRead+Send>,Box::new(BufReader::new(stdout)) as Box<dyn BufRead+Send>]{
+let a=app.clone();thread::spawn(move||{for line in reader.lines(){if let Ok(line)=line{let _=a.emit("progress",Progress{id,line});}}});
+}
+thread::spawn(move||{let success=loop{let status=child.lock().ok().and_then(|mut c|c.try_wait().ok()).flatten();if let Some(s)=status{break s.success()}thread::sleep(Duration::from_millis(250))};let _=app.emit("finished",Finished{id,success});let st=app.state::<Transfers>();if let Ok(mut a)=st.active.lock(){a.remove(&id);}});
+Ok(id)
+}
+#[tauri::command] fn cancel(state:State<'_,Transfers>,id:u64)->Result<(),String>{let c=state.active.lock().map_err(|e|e.to_string())?.get(&id).cloned().ok_or("Transfer not running")?;let mut child=c.lock().map_err(|e|e.to_string())?;child.kill().map_err(|e|e.to_string())}
+#[tauri::command] fn picker(folder:bool)->Result<Vec<String>,String>{
+#[cfg(target_os="windows")] {
+let code=if folder{r#"Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; if($d.ShowDialog() -eq 'OK'){$d.SelectedPath | ConvertTo-Json -Compress}"#}else{r#"Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect=$true; if($d.ShowDialog() -eq 'OK'){$d.FileNames | ConvertTo-Json -Compress}"#};
+let out=Command::new("powershell.exe").args(["-NoProfile","-STA","-Command",code]).output().map_err(|e|e.to_string())?;let s=String::from_utf8_lossy(&out.stdout).trim().to_string();if s.is_empty(){return Ok(vec![])}
+let v:serde_json::Value=serde_json::from_str(&s).map_err(|e|e.to_string())?;
+return Ok(match v{serde_json::Value::String(s)=>vec![s],serde_json::Value::Array(arr)=>arr.into_iter().filter_map(|x|x.as_str().map(str::to_string)).collect(),_=>vec![]})
+}
+#[cfg(not(target_os="windows"))] {let _=folder;Err("Windows only".into())}
+}
+pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker]).run(tauri::generate_context!()).expect("Tauri application failed");}
