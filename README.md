@@ -4,7 +4,7 @@ Lightweight Windows desktop GUI for Rclone, developed by **Muhammad Nazim (acim1
 
 [Download releases](https://github.com/acim1140/rclone-transfer-manager/releases) · [Windows builds](https://github.com/acim1140/rclone-transfer-manager/actions)
 
-## Features — v0.2.0
+## Features — v0.3.0
 
 - Browse Google Drive and view storage quota.
 - Upload and download files and folders, preserving folder names.
@@ -15,6 +15,11 @@ Lightweight Windows desktop GUI for Rclone, developed by **Muhammad Nazim (acim1
 - Search the current folder and sort by name, size or date.
 - Responsive desktop layout with Light, Dark and System themes.
 - About page with developer and engine information.
+
+- Account identity lookup with remote-name fallback when unavailable.
+- Sidebar account switcher and remembered active remote.
+- Post-login application focus and success notification.
+- File context menu, properties and new folder creation.
 
 ## Installation
 
