@@ -89,4 +89,8 @@ fn authenticate(name:&str)->Result<(),String>{
  } Ok(())
  }).await.map_err(|e|e.to_string())?
 }
-pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account,trash_items]).run(tauri::generate_context!()).expect("Tauri application failed");}
+#[tauri::command] fn open_project()->Result<(),String>{
+ #[cfg(target_os="windows")] {hidden_command("explorer.exe").arg("https://github.com/acim1140/rclone-transfer-manager").spawn().map_err(|e|e.to_string())?;Ok(())}
+ #[cfg(not(target_os="windows"))] {Err("Windows only".into())}
+}
+pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account,trash_items,open_project]).run(tauri::generate_context!()).expect("Tauri application failed");}
