@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — Preview
+
+- Account identity lookup with remote-name fallback when unavailable.
+- Sidebar account switcher and remembered active remote.
+- Post-login application focus and success notification.
+- File context menu, properties and new folder creation.
+
+Unsigned installer; Windows runtime testing remains required.
+
 ## 0.2.0 — Preview
 
 - Responsive desktop UI, light/dark/system themes and About page.
