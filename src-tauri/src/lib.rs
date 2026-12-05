@@ -43,20 +43,37 @@ return Ok(match v{serde_json::Value::String(s)=>vec![s],serde_json::Value::Array
 }
 #[cfg(not(target_os="windows"))] {let _=folder;Err("Windows only".into())}
 }
-#[tauri::command] async fn add_account(name:String,client_id:String,client_secret:String)->Result<(),String>{
- checked_remote(&name)?;
+fn authenticate(name:&str)->Result<(),String>{
+ let mut c=rclone_command();
+ c.args(["config","reconnect",&format!("{name}:" )]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+ let mut child=c.spawn().map_err(|e|e.to_string())?;
+ if let Some(mut input)=child.stdin.take(){use std::io::Write; input.write_all(b"y\ny\nn\n").map_err(|e|e.to_string())?;}
+ let out=child.wait_with_output().map_err(|e|e.to_string())?;
+ if !out.status.success(){return Err("Google sign-in did not complete. Check browser authorization and try again.".into())}
+ run_cmd(&["about",&format!("{name}:"),"--json"])?;
+ Ok(())
+}
+#[tauri::command] async fn add_account(name:String,template:String)->Result<(),String>{
+ checked_remote(&name)?;checked_remote(&template)?;
+ tauri::async_runtime::spawn_blocking(move||{
  let existing=run_cmd(&["listremotes"])?;
  if existing.lines().any(|s|s==format!("{name}:")){return Err("Account name already exists".into())}
- if client_id.trim().is_empty()||client_secret.trim().is_empty(){return Err("OAuth client ID and secret required".into())}
- run_cmd(&["config","create",&name,"drive","client_id",&client_id,"client_secret",&client_secret,"scope","drive","--non-interactive","--no-obscure"])?;
+ let raw=run_cmd(&["config","dump"])?;
+ let config:serde_json::Value=serde_json::from_str(&raw).map_err(|_|"Cannot read local OAuth configuration")?;
+ let src=config.get(&template).ok_or("Choose an existing Google Drive account")?;
+ if src["type"].as_str()!=Some("drive"){return Err("Choose a Google Drive account".into())}
+ let id=src["client_id"].as_str().unwrap_or("");
+ let secret=src["client_secret"].as_str().unwrap_or("");
+ if id.is_empty()||secret.is_empty(){return Err("Existing account has no custom OAuth credentials".into())}
+ // Create a separate remote without copying its access token.
+ let result=run_cmd(&["config","create",&name,"drive","client_id",id,"client_secret",secret,"scope","drive","--non-interactive","--no-obscure"]);
+ if result.is_err(){return Err("Could not create account configuration".into())}
+ if let Err(e)=authenticate(&name){let _=run_cmd(&["config","delete",&name]);return Err(e)}
  Ok(())
+ }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command] async fn reconnect_account(name:String)->Result<(),String>{
  checked_remote(&name)?;
- let mut c=rclone_command(); c.args(["config","reconnect",&format!("{name}:" )]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
- let mut child=c.spawn().map_err(|e|e.to_string())?;
- if let Some(mut input)=child.stdin.take(){use std::io::Write; let _=input.write_all(b"y\ny\n");}
- let out=child.wait_with_output().map_err(|e|e.to_string())?;
- if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).to_string())} Ok(())
+ tauri::async_runtime::spawn_blocking(move||authenticate(&name)).await.map_err(|e|e.to_string())?
 }
 pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account]).run(tauri::generate_context!()).expect("Tauri application failed");}
