@@ -4,7 +4,16 @@ use tauri::{AppHandle,Emitter,Manager,State};
 struct Transfers { active:Mutex<HashMap<u64,Arc<Mutex<Child>>>>,next:Mutex<u64> }
 #[derive(Clone,Serialize)] struct Progress { id:u64,line:String }
 #[derive(Clone,Serialize)] struct Finished { id:u64,success:bool }
-fn run_cmd(args:&[&str])->Result<String,String>{let out=Command::new("rclone").args(args).output().map_err(|e|format!("Cannot start rclone: {e}"))?;if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).to_string())}Ok(String::from_utf8_lossy(&out.stdout).to_string())}
+fn rclone_command()->Command {
+ if let Some(local)=std::env::var_os("LOCALAPPDATA"){
+ let base=std::path::PathBuf::from(local).join("Microsoft").join("WinGet");
+ let link=base.join("Links").join("rclone.exe");
+ if link.is_file(){return Command::new(link)}
+ if let Ok(entries)=std::fs::read_dir(base.join("Packages")){for e in entries.flatten(){if e.file_name().to_string_lossy().starts_with("Rclone.Rclone_"){let p=e.path().join("rclone.exe");if p.is_file(){return Command::new(p)}if let Ok(sub)=std::fs::read_dir(e.path()){for d in sub.flatten(){let p=d.path().join("rclone.exe");if p.is_file(){return Command::new(p)}}}}}}
+ }
+ Command::new("rclone.exe")
+}
+fn run_cmd(args:&[&str])->Result<String,String>{let out=rclone_command().args(args).output().map_err(|e|format!("Cannot start rclone: {e}"))?;if !out.status.success(){return Err(String::from_utf8_lossy(&out.stderr).to_string())}Ok(String::from_utf8_lossy(&out.stdout).to_string())}
 fn checked_remote(r:&str)->Result<(),String>{if r.is_empty()||!r.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c=='-'||c==' '){return Err("Invalid remote name".into())}Ok(())}
 #[tauri::command] fn version()->Result<String,String>{run_cmd(&["version"]).map(|x|x.lines().next().unwrap_or("").to_string())}
 #[tauri::command] fn remotes()->Result<Vec<String>,String>{run_cmd(&["listremotes"]).map(|x|x.lines().map(|s|s.trim_end_matches(':').to_string()).filter(|s|!s.is_empty()).collect())}
@@ -14,7 +23,7 @@ fn checked_remote(r:&str)->Result<(),String>{if r.is_empty()||!r.chars().all(|c|
 if source.trim().is_empty()||destination.trim().is_empty(){return Err("Source and destination are required".into())}
 if !["16M","32M","64M","128M","256M"].contains(&chunk.as_str()) || !(1..=16).contains(&parallel){return Err("Invalid transfer settings".into())}
 let id={let mut n=state.next.lock().map_err(|e|e.to_string())?;*n+=1;*n};
-let mut child=Command::new("rclone").args(["copy",&source,&destination,"--stats","1s","--stats-one-line","--stats-log-level","NOTICE","--log-level","NOTICE","--drive-chunk-size",&chunk,"--transfers",&parallel.to_string(),"--checkers","8","--retries","5"]).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).spawn().map_err(|e|e.to_string())?;
+let mut child=rclone_command().args(["copy",&source,&destination,"--stats","1s","--stats-one-line","--stats-log-level","NOTICE","--log-level","NOTICE","--drive-chunk-size",&chunk,"--transfers",&parallel.to_string(),"--checkers","8","--retries","5"]).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).spawn().map_err(|e|e.to_string())?;
 let stderr=child.stderr.take().ok_or("Cannot capture process log")?;let stdout=child.stdout.take().ok_or("Cannot capture process output")?;
 let child=Arc::new(Mutex::new(child));state.active.lock().map_err(|e|e.to_string())?.insert(id,child.clone());
 for reader in [Box::new(BufReader::new(stderr)) as Box<dyn BufRead+Send>,Box::new(BufReader::new(stdout)) as Box<dyn BufRead+Send>]{
