@@ -76,4 +76,17 @@ fn authenticate(name:&str)->Result<(),String>{
  checked_remote(&name)?;
  tauri::async_runtime::spawn_blocking(move||authenticate(&name)).await.map_err(|e|e.to_string())?
 }
-pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account]).run(tauri::generate_context!()).expect("Tauri application failed");}
+#[tauri::command] async fn trash_items(remote:String,paths:Vec<String>)->Result<(),String>{
+ checked_remote(&remote)?;
+ if paths.is_empty() || paths.iter().any(|p|p.trim().is_empty()||p.starts_with('/')||p.split('/').any(|x|x==".."||x=="."||x.is_empty())){return Err("Invalid file selection".into())}
+ tauri::async_runtime::spawn_blocking(move||{
+ let raw=run_cmd(&["config","dump"])?;
+ let config:serde_json::Value=serde_json::from_str(&raw).map_err(|_|"Cannot read configuration")?;
+ if config.get(&remote).and_then(|x|x["type"].as_str())!=Some("drive"){return Err("Trash is supported only for Google Drive".into())}
+ for p in paths {let target=format!("{remote}:{p}");let stat=run_cmd(&["lsjson","--stat",&target])?;let item:serde_json::Value=serde_json::from_str(&stat).map_err(|_|"Cannot identify selected item")?;
+ let command=if item["IsDir"].as_bool()==Some(true){"purge"}else{"deletefile"};
+ run_cmd(&[command,&target,"--drive-use-trash=true"])?;
+ } Ok(())
+ }).await.map_err(|e|e.to_string())?
+}
+pub fn run(){tauri::Builder::default().manage(Transfers{active:Mutex::new(HashMap::new()),next:Mutex::new(0)}).invoke_handler(tauri::generate_handler![version,remotes,browse,quota,transfer,cancel,picker,add_account,reconnect_account,trash_items]).run(tauri::generate_context!()).expect("Tauri application failed");}
