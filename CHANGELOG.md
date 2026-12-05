@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 — Preview
+
+- Single sidebar account switcher with Google identity labels when available.
+- Compact storage display and refreshed quota after authentication.
+- Expanded identity response parsing.
+- Runtime identity verification still required.
+
+# Changelog
+
 ## 0.3.0 — Preview
 
 - Account identity lookup with remote-name fallback when unavailable.
