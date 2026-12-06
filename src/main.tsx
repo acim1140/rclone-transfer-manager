@@ -1,31 +1,312 @@
-import React,{useEffect,useState} from "react";import{createRoot}from"react-dom/client";import{invoke}from"@tauri-apps/api/core";import{listen}from"@tauri-apps/api/event";import{Cloud,Upload,Download,Folder,File,RefreshCw,Settings,Activity,X,ArrowLeft,Trash2,Info,Search,Sun,Moon,Monitor}from"lucide-react";import "./style.css";
-type FileItem={Name:string;Path:string;IsDir:boolean;Size:number;ModTime:string};type Job={id:number;name:string;state:string;lines:string[]};type Quota={total?:number;used?:number;free?:number};
-function App(){const[version,setVersion]=useState("Not detected"),[remotes,setRemotes]=useState<string[]>([]),[remote,setRemote]=useState(""),[path,setPath]=useState(""),[files,setFiles]=useState<FileItem[]>([]),[quota,setQuota]=useState<Quota>({}),[jobs,setJobs]=useState<Job[]>([]),[selected,setSelected]=useState<string[]>([]),[view,setView]=useState("drive"),[chunk,setChunk]=useState("128M"),[parallel,setParallel]=useState(4),[error,setError]=useState(""),[busy,setBusy]=useState(false);
-const [identity,setIdentity]=useState<{name?:string;email?:string}>({}),[identities,setIdentities]=useState<Record<string,{name?:string;email?:string}>>({}),[accountMenu,setAccountMenu]=useState(false),[notice,setNotice]=useState(""),[authRevision,setAuthRevision]=useState(0),[folderName,setFolderName]=useState(""),[folderOpen,setFolderOpen]=useState(false),[menu,setMenu]=useState<{x:number;y:number;file:FileItem}|null>(null),[properties,setProperties]=useState<FileItem|null>(null);
-useEffect(()=>{let alive=true;setIdentity({});if(remote)invoke<{name?:string;email?:string}>("account_info",{remote}).then(v=>{if(alive){setIdentity(v);setIdentities(old=>({...old,[remote]:v}))}}).catch(()=>{});return()=>{alive=false}},[remote,authRevision]);
-useEffect(()=>{let alive=true;for(const r of remotes)invoke<{name?:string;email?:string}>("account_info",{remote:r}).then(v=>{if(alive)setIdentities(old=>({...old,[r]:v}))}).catch(()=>{});return()=>{alive=false}},[remotes,authRevision]);
-useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close()};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key)}},[]);
-const [theme,setTheme]=useState(localStorage.getItem("theme")||"system"),[query,setQuery]=useState(""),[sort,setSort]=useState("name");
-useEffect(()=>{const media=matchMedia("(prefers-color-scheme: dark)");const apply=()=>{document.documentElement.dataset.theme=theme==="system"?(media.matches?"dark":"light"):theme};apply();localStorage.setItem("theme",theme);media.addEventListener("change",apply);return()=>media.removeEventListener("change",apply)},[theme]);
-useEffect(()=>{setQuery("");setSelected([])},[remote,path]);
-const visible=files.filter(f=>f.Name.toLowerCase().includes(query.toLowerCase())).sort((a,b)=>Number(b.IsDir)-Number(a.IsDir)||(sort==="size"?b.Size-a.Size:sort==="date"?b.ModTime.localeCompare(a.ModTime):a.Name.localeCompare(b.Name)));
-const size=(n?:number)=>n==null?"—":n<1048576?(n/1024).toFixed(1)+" KB":n<1073741824?(n/1048576).toFixed(1)+" MB":(n/1073741824).toFixed(2)+" GB";
-async function load(r=remote,p=path){if(!r)return;setBusy(true);setError("");setSelected([]);try{let f=await invoke<FileItem[]>("browse",{remote:r,path:p});setFiles(f.sort((a,b)=>Number(b.IsDir)-Number(a.IsDir)||a.Name.localeCompare(b.Name)));setPath(p);setSelected([]);}catch(e){setError(String(e))}finally{setBusy(false)}}
-useEffect(()=>{invoke<string>("version").then(setVersion).catch(e=>setError(String(e)));invoke<string[]>("remotes").then(r=>{setRemotes(r);if(r.length)setRemote(r.includes(localStorage.getItem("activeRemote")||"")?localStorage.getItem("activeRemote")!:r[0])}).catch(e=>setError(String(e)))},[]);
-useEffect(()=>{if(remote){localStorage.setItem("activeRemote",remote);setFiles([]);void load(remote,"");setQuota({});let alive=true;void invoke<Quota>("quota",{remote}).then(v=>{if(alive)setQuota(v)}).catch(()=>{});return()=>{alive=false}}},[remote,authRevision]);
-useEffect(()=>{let a=()=>{},b=()=>{};void listen<{id:number;line:string}>("progress",e=>setJobs(j=>j.map(x=>x.id===e.payload.id?{...x,lines:[...x.lines.slice(-50),e.payload.line]}:x))).then(u=>a=u);void listen<{id:number;success:boolean}>("finished",e=>{setJobs(j=>j.map(x=>x.id===e.payload.id?{...x,state:e.payload.success?"Completed":"Failed or cancelled"}:x));if(e.payload.success)void load()}).then(u=>b=u);return()=>{a();b()}},[remote,path]);
-async function go(source:string,destination:string,name:string){try{const id=await invoke<number>("transfer",{source,destination,chunk,parallel});setJobs(j=>[{id,name,state:"Running",lines:[]},...j]);setView("transfers")}catch(e){setError(String(e))}}
-async function upload(folder=false){try{const paths=await invoke<string[]>("picker",{folder});for(const s of paths){await go(s,remote+":"+[path,...(folder?[s.split(/[\\/]/).pop()||"Folder"]:[])].filter(Boolean).join("/"),s.split(/[\\/]/).pop()||s)}}catch(e){setError(String(e))}}
-async function download(items=selected){try{const folders=await invoke<string[]>("picker",{folder:true});if(!folders[0])return;for(const p of items){const f=files.find(x=>x.Path===p);if(f)await go(remote+":"+[path,f.Name].filter(Boolean).join("/"),folders[0]+(f.IsDir?"\\"+f.Name:""),f.Name)}}catch(e){setError(String(e))}}
-const [accountName,setAccountName]=useState(""),[authBusy,setAuthBusy]=useState(false);async function accountAction(add:boolean){setAuthBusy(true);setError("");try{const name=add?accountName.trim():remote;if(add)await invoke("add_account",{name,template:remote});else await invoke("reconnect_account",{name});const r=await invoke<string[]>("remotes");setRemotes(r);setRemote(name);setAccountName("");setView("drive");setAuthRevision(v=>v+1);setNotice("Google sign-in completed");void invoke("focus_app").catch(()=>{});void load(name,"")}catch(e){setError(String(e));setRemotes(await invoke<string[]>("remotes").catch(()=>remotes))}finally{setAuthBusy(false)}}
-const [trashOpen,setTrashOpen]=useState(false),[trashing,setTrashing]=useState(false);
-async function trashSelected(){setTrashing(true);setError("");let failure="";try{await invoke("trash_items",{remote,paths:selected.map(p=>[path,p].filter(Boolean).join("/"))});}catch(e){failure=String(e)}finally{setTrashOpen(false);await load();if(failure)setError(failure);setTrashing(false)}}
-const current=path.split("/").filter(Boolean);
-return <div className="app" onContextMenu={e=>e.preventDefault()}><aside><div className="logo"><Cloud/> <b>rclone<span>manager</span></b></div><small className="aside-label">WORKSPACE</small><button className={view==="drive"?"active":""} onClick={()=>setView("drive")}><Cloud size={18}/> Cloud Drive</button><button className={view==="transfers"?"active":""} onClick={()=>setView("transfers")}><Activity size={18}/> Transfers <i>{jobs.filter(x=>x.state==="Running").length}</i></button><small className="aside-label secondary-label">PREFERENCES</small><button className={view==="settings"?"active":""} onClick={()=>setView("settings")}><Settings size={18}/> Settings</button><button className={view==="accounts"?"active":""} onClick={()=>setView("accounts")}><Cloud size={18}/> Accounts</button><button className={view==="about"?"active":""} onClick={()=>setView("about")}><Info size={18}/> About</button><div className="asidefoot"><small>{size(quota.used)} / {size(quota.total)} used</small><div className="bar"><div style={{width:quota.total?Math.min(100,(quota.used||0)/quota.total*100)+"%":"0%"}}/></div><small>{size(quota.free)} available</small><div className="accountcard"><div className="avatar">{(identity.name||identity.email||remote||"?").slice(0,1).toUpperCase()}</div><div className="accounttext"><b>{identity.name||identity.email||remote||"No account"}</b><small title={identity.email}>{identity.email||"Google identity unavailable"}</small></div></div><button aria-expanded={accountMenu} onClick={()=>setAccountMenu(v=>!v)}>Switch account ▾</button>{accountMenu&&<div style={{display:"grid",gap:4}}>{remotes.map(r=><button key={r} disabled={busy||authBusy} onClick={()=>{setRemote(r);setAccountMenu(false)}} style={{display:"block",textAlign:"left",overflowWrap:"anywhere"}}>{r===remote?"✓ ":""}{identities[r]?.name||identities[r]?.email||r}<small style={{display:"block"}}>{identities[r]?.email||"Identity not available"}</small></button>)}<button onClick={()=>{setView("accounts");setAccountMenu(false)}}>+ Add / manage accounts</button></div>}{remote?"● Rclone connected":"○ Rclone not connected"}<small>{version}</small></div></aside><main><header><div><h1>{view==="drive"?"Cloud Drive":view==="transfers"?"Transfers":view==="accounts"?"Accounts":view==="about"?"About":"Settings"}</h1><p>{view==="drive"?"Browse and manage your cloud storage":view==="transfers"?"Monitor your active transfers":view==="accounts"?"Manage your Google Drive connections":view==="about"?"Application information":"Personalize your workspace"}</p></div>{view==="drive"&&<div className="right"><button onClick={()=>{if(remote)void load();else window.location.reload()}}><RefreshCw size={16}/></button></div>}</header>{notice&&<div className="notice">{notice}<button onClick={()=>setNotice("")}><X size={16}/></button></div>}{error&&<div className="error">{error}<button onClick={()=>setError("")}><X size={16}/></button></div>}
-{view==="drive"&&<><div className="panel"><div className="toolbar"><div className="crumb"><button onClick={()=>load(remote,"")}><Folder size={17}/> My Drive</button>{current.map((v,i)=><React.Fragment key={i}><span>/</span><button onClick={()=>load(remote,current.slice(0,i+1).join("/"))}>{v}</button></React.Fragment>)}</div><div className="right"><button disabled={!remote||busy} onClick={()=>{setFolderName("");setFolderOpen(true)}}>+ New folder</button><button disabled={!remote||busy} onClick={()=>upload(true)}><Folder size={15}/> Upload folder</button><button className="primary" disabled={!remote||busy} onClick={()=>upload()}><Upload size={15}/> Upload files</button></div></div><div className="filetools"><div className="search"><Search size={16}/><input aria-label="Search current folder" placeholder="Search this folder" value={query} onChange={e=>{setQuery(e.target.value);setSelected([])}}/></div><select aria-label="Sort files" value={sort} onChange={e=>setSort(e.target.value)}><option value="name">Name</option><option value="size">Largest first</option><option value="date">Newest first</option></select></div><table><thead><tr><th><input type="checkbox" checked={visible.length>0&&visible.every(f=>selected.includes(f.Path))} onChange={e=>setSelected(e.target.checked?visible.map(f=>f.Path):[])}/></th><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody>{visible.map(f=><tr key={f.Path} onContextMenu={e=>{e.preventDefault();if(!busy)setMenu({x:Math.max(0,Math.min(e.clientX,window.innerWidth-210)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-190)),file:f})}}><td><input type="checkbox" checked={selected.includes(f.Path)} onChange={e=>setSelected(s=>e.target.checked?[...s,f.Path]:s.filter(x=>x!==f.Path))}/></td><td><button className="filename" onClick={()=>f.IsDir&&load(remote,[path,f.Name].filter(Boolean).join("/"))}>{f.IsDir?<Folder className="yellow" size={20}/>:<File size={20}/>} {f.Name}</button></td><td>{f.IsDir?"—":size(f.Size)}</td><td>{f.ModTime?new Date(f.ModTime).toLocaleDateString():""}</td></tr>)}</tbody></table>{!visible.length&&<div className="empty"><Folder size={30}/><p>{busy?"Loading files…":query?"No matching files":"This folder is empty"}</p></div>}<div className="bottom"><span>{busy?"Loading...":files.length?selected.length+" selected":"No files available"}</span><div className="right"><button disabled={!remote||busy||!selected.length||trashing} onClick={()=>setTrashOpen(true)}><Trash2 size={16}/> Move to Trash</button><button disabled={!selected.length||trashing} onClick={()=>download()}><Download size={16}/> Download selected</button></div></div></div></>}
-{view==="transfers"&&<div className="panel"><div className="title">Transfer queue</div>{jobs.length===0?<p className="empty">No transfers yet. Choose Upload files from Cloud Drive.</p>:jobs.map(j=>{const last=j.lines.slice(-1)[0]||"";const pct=last.match(/(\d{1,3})%/)?.[1];return <div className="job" key={j.id}><div className="jobhead"><Upload size={20}/><div><b>{j.name}</b><small>{j.state} · {last.slice(0,130)}</small></div>{j.state==="Running"&&<button onClick={()=>invoke("cancel",{id:j.id}).catch(e=>setError(String(e)))}><X size={16}/></button>}</div><div className="bar"><div style={{width:j.state==="Completed"?"100%":(pct||"0")+"%"}}/></div><details><summary>Transfer logs</summary><pre>{j.lines.join("\n")||"Waiting for transfer data..."}</pre></details></div>})}</div>}
-{view==="accounts"&&<div className="panel settings"><div className="title">Google Drive accounts</div><label>Signed-in identity <b>{identity.name||identity.email||"Unavailable from Rclone"} {identity.name&&identity.email?`(${identity.email})`:""}</b></label><label>Active account <b>{identity.email||identity.name||remote}</b></label><label>Reconnect current account <button disabled={!remote||authBusy} onClick={()=>accountAction(false)}>Sign in again</button></label><div className="title">Add Google Drive account</div><label>Account name <input value={accountName} onChange={e=>setAccountName(e.target.value)} placeholder="gdrive-personal"/></label><p>Uses the OAuth configuration of your active account. Choose a different Google account in the browser to keep both drives separate.</p><label>Authenticate in browser <button className="primary" disabled={authBusy||!accountName.trim()||!remote} onClick={()=>accountAction(true)}>{authBusy?"Waiting for browser…" :"Sign in with Google"}</button></label></div>}{view==="settings"&&<div className="panel settings"><div className="title">Appearance</div><label>Theme <div className="themes">{[["light","Light"],["dark","Dark"],["system","System"]].map(([v,t])=><button key={v} className={theme===v?"primary":""} onClick={()=>setTheme(v)}>{v==="light"?<Sun size={16}/>:v==="dark"?<Moon size={16}/>:<Monitor size={16}/>} {t}</button>)}</div></label><div className="title">Transfer settings</div><label>Google Drive chunk size <select value={chunk} onChange={e=>setChunk(e.target.value)}>{["16M","32M","64M","128M","256M"].map(x=><option key={x}>{x}</option>)}</select></label><label>Parallel transfers <input type="number" min={1} max={16} value={parallel} onChange={e=>setParallel(Math.min(16,Math.max(1,Number(e.target.value))))}/></label><p>Rclone handles all transfers locally. Same settings as the CLI can deliver the same throughput.</p></div>}{view==="about"&&<div className="panel about"><div className="aboutmark"><Cloud size={36}/></div><h2>Rclone Transfer Manager</h2><p>Version 0.3.1 · Windows desktop</p><p>A lightweight, local-first interface for managing cloud files and transfers with Rclone.</p><div className="aboutdetails"><label>Developer <b>Muhammad Nazim (acim1140)</b></label><label>Transfer engine <b>{version}</b></label><label>Technology <b>Tauri · Rust · React</b></label><label>Source code <button onClick={()=>invoke("open_project").catch(e=>setError(String(e)))}>GitHub repository</button></label></div></div>}{trashOpen&&<div role="dialog" aria-modal="true" style={{position:"fixed",inset:0,background:"#0009",display:"grid",placeItems:"center",zIndex:100}}><div style={{background:"var(--surface)",border:"1px solid var(--border)",borderRadius:12,padding:24,width:"min(420px,90vw)"}}><h2>Move {selected.length} item(s) to Trash?</h2><p>Selected files and folders, including folder contents, will be moved to Google Drive Trash.</p><div className="right"><button disabled={trashing} onClick={()=>setTrashOpen(false)}>Cancel</button><button disabled={trashing} style={{background:"#a83242",color:"white"}} onClick={trashSelected}>{trashing?"Moving…":"Move to Trash"}</button></div></div></div>}{menu&&<div className="contextmenu" style={{left:menu.x,top:menu.y}}>{menu.file.IsDir&&<button onClick={()=>load(remote,[path,menu.file.Name].filter(Boolean).join("/"))}>Open folder</button>}<button onClick={()=>download([menu.file.Path])}><Download size={16}/> Download</button><button onClick={()=>setProperties(menu.file)}><Info size={16}/> Properties</button><button onClick={()=>{setSelected([menu.file.Path]);setTrashOpen(true)}}><Trash2 size={16}/> Move to Trash</button></div>}
-{properties&&<div className="modal"><div><h2>Properties</h2><p>{properties.Name}</p><p>Type: {properties.IsDir?"Folder":"File"}</p><p>Size: {properties.IsDir?"Not calculated":size(properties.Size)}</p><p>Modified: {properties.ModTime}</p><button onClick={()=>setProperties(null)}>Close</button></div></div>}
-{folderOpen&&<div className="modal"><div><h2>New folder</h2><form onSubmit={async e=>{e.preventDefault();try{await invoke("new_folder",{remote,path,name:folderName.trim()});setFolderOpen(false);await load()}catch(e){setError(String(e));setFolderOpen(false)}}}><input autoFocus required value={folderName} onChange={e=>setFolderName(e.target.value)} placeholder="Folder name"/><div className="right"><button type="button" onClick={()=>setFolderOpen(false)}>Cancel</button><button className="primary" type="submit">Create</button></div></form></div></div>}
-<footer>Rclone Transfer Manager v0.3.1 · Local-first desktop app</footer></main></div>}
-createRoot(document.getElementById("root")!).render(<App/>);
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { listen } from "@tauri-apps/api/event";
+import { Activity, ChevronDown, Cloud, HardDrive, History, Settings as SettingsIcon, UserRound, WifiOff } from "lucide-react";
+import {
+  accountLabel, call, endpointName, errorText, isActive,
+  type Account, type Clipboard, type EngineInfo, type Job, type Remote, type Settings,
+} from "./api";
+import { FileBrowser } from "./FileBrowser";
+import { AccountsPanel, Avatar, GlobalTransfers, SettingsPanel, Storage, TransfersPanel, type PanelMode } from "./Panels";
+import { I18nProvider, useI18n, type Language } from "./i18n";
+import { Empty, ErrorBanner, Skeleton, Toast } from "./ui";
+import appLogo from "../assets/alirdrive.svg";
+import "./style.css";
+
+type Page = "drive" | "shared" | "transfers" | "history" | "accounts" | "settings";
+const pages = [
+  { id: "drive", icon: Cloud },
+  { id: "shared", icon: HardDrive },
+  { id: "transfers", icon: Activity },
+  { id: "history", icon: History },
+  { id: "accounts", icon: UserRound },
+  { id: "settings", icon: SettingsIcon },
+] as const;
+
+function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
+  const { t, error: translateError, locale, number } = useI18n();
+  const [page, setPage] = useState<Page>("drive");
+  const [browserPage, setBrowserPage] = useState<"drive" | "shared">("drive");
+  const [settings, setSettings] = useState<Settings>();
+  const [engine, setEngine] = useState<EngineInfo>();
+  const [workspaceError, setWorkspaceError] = useState("");
+  const [remotes, setRemotes] = useState<Remote[]>([]);
+  const [activeName, setActiveName] = useState(() => localStorage.getItem("activeRemote") || "");
+  const [accounts, setAccounts] = useState<Record<string, Account>>({});
+  const [accountError, setAccountError] = useState("");
+  const [accountLoading, setAccountLoading] = useState(false);
+  const [accountMenu, setAccountMenu] = useState(false);
+  const [configRevision, setConfigRevision] = useState(0);
+  const [fileRevision, setFileRevision] = useState(0);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [panelMode, setPanelMode] = useState<PanelMode>("closed");
+  const [panelIds, setPanelIds] = useState<Set<number>>(new Set());
+  const [clipboard, setClipboard] = useState<Clipboard | null>(null);
+  const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const accountSwitcher = useRef<HTMLDivElement>(null);
+  const settingsRef = useRef<Settings | undefined>(undefined);
+  const activeRef = useRef(activeName);
+  const refreshTimer = useRef<number | undefined>(undefined);
+  const activeJobs = useRef(new Set<number>());
+  const translations = useRef(t);
+  const refreshSequence = useRef(0);
+  const active = remotes.find(remote => remote.name === activeName);
+  const account = active ? accounts[active.name] : undefined;
+  const activeLabel = accountLabel(active, account, t(active ? "account.google" : "account.empty"));
+  translations.current = t;
+
+  useEffect(() => { document.documentElement.lang = locale; }, [locale]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const notify = useCallback((message: string, error = false) => {
+    window.clearTimeout(timer.current);
+    setToast({ message, error });
+    timer.current = window.setTimeout(() => setToast(null), error ? 9000 : 4500);
+  }, []);
+
+  function switchAccount(name: string) {
+    activeRef.current = name;
+    setActiveName(name);
+    setAccountMenu(false);
+    if (name) localStorage.setItem("activeRemote", name); else localStorage.removeItem("activeRemote");
+    if (page === "shared" && remotes.find(remote => remote.name === name)?.type !== "drive") setPage("drive");
+  }
+
+  const refreshRemotes = useCallback(async (preferred?: string) => {
+    const token = ++refreshSequence.current;
+    try {
+      const [info, list, cached] = await Promise.all([
+        call<EngineInfo>("engine_info"), call<Remote[]>("remotes"), call<Record<string, Account>>("cached_accounts"),
+      ]);
+      if (token !== refreshSequence.current) return;
+      setWorkspaceError("");
+      setEngine(info);
+      setRemotes(list);
+      const selected = preferred || activeRef.current;
+      const next = list.some(remote => remote.name === selected) ? selected : list[0]?.name || "";
+      activeRef.current = next;
+      setActiveName(next);
+      if (next) localStorage.setItem("activeRemote", next); else localStorage.removeItem("activeRemote");
+      const available = new Set(list.map(remote => remote.name));
+      setAccounts(Object.fromEntries(Object.entries(cached).filter(([name]) => available.has(name))));
+      setConfigRevision(value => value + 1);
+    } catch (e) {
+      if (token === refreshSequence.current) setWorkspaceError(errorText(e));
+      throw e;
+    }
+  }, []);
+
+  useEffect(() => {
+    void call<Settings>("get_settings").then(value => {
+      // Keep the appearance preference from earlier app versions.
+      const previous = localStorage.getItem("theme");
+      if (previous === "light" || previous === "dark" || previous === "system") {
+        localStorage.removeItem("theme");
+        void call<Settings>("save_settings", { settings: { ...value, theme: previous } })
+          .then(setSettings).catch(() => setSettings(value));
+      } else {
+        setSettings(value);
+      }
+    }).catch(e => setWorkspaceError(errorText(e)));
+    void refreshRemotes().catch(() => {});
+  }, [refreshRemotes]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+    if (settings) setLanguage(settings.language);
+  }, [settings, setLanguage]);
+
+  useEffect(() => {
+    const theme = settings?.theme ?? "system";
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const update = () => { document.documentElement.dataset.theme = theme === "system" ? (media.matches ? "dark" : "light") : theme; };
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [settings?.theme]);
+
+  const refreshAccount = useCallback(async (name: string) => {
+    const token = refreshSequence.current;
+    const value = await call<Account>("account", { name });
+    if (token === refreshSequence.current) setAccounts(previous => ({ ...previous, [name]: value }));
+  }, []);
+
+  useEffect(() => {
+    if (!activeName) return;
+    let current = true;
+    setAccountLoading(true);
+    setAccountError("");
+    void refreshAccount(activeName).catch(e => {
+      if (current) setAccountError(errorText(e));
+    }).finally(() => { if (current) setAccountLoading(false); });
+    return () => { current = false; };
+  }, [activeName, configRevision, refreshAccount]);
+
+  useEffect(() => {
+    let alive = true;
+    const unsubscribers: (() => void)[] = [];
+    function setListener(unsubscribe: () => void) {
+      if (alive) unsubscribers.push(unsubscribe); else unsubscribe();
+    }
+    function reload() {
+      void call<Job[]>("transfer_jobs").then(data => {
+        if (!alive) return;
+        setJobs(previous => {
+          const merged = new Map(data.map(job => [job.id, job]));
+          for (const job of previous) merged.set(job.id, job);
+          return [...merged.values()].sort((a, b) => b.id - a.id).slice(0, 1200);
+        });
+      }).catch(e => { if (alive) notify(errorText(e), true); });
+    }
+    const status = listen<Job>("transfer-changed", ({ payload: job }) => {
+      if (!alive) return;
+      const active = activeJobs.current;
+      const tracked = active.has(job.id);
+      if (isActive(job)) {
+        if (!tracked) {
+          if (!active.size && (settingsRef.current?.autoShowTransfers ?? true)) {
+            setPanelMode(mode => mode === "closed" ? "open" : mode);
+          }
+          active.add(job.id);
+          setPanelIds(previous => new Set(previous).add(job.id));
+        }
+      } else if (tracked) {
+        active.delete(job.id);
+      }
+      setJobs(previous => [job, ...previous.filter(item => item.id !== job.id)].sort((a, b) => b.id - a.id).slice(0, 1200));
+      if (!isActive(job) && tracked) {
+        if (settingsRef.current?.notifications && (job.status === "completed" || job.status === "failed")) {
+          notify(translations.current(job.status === "completed" ? "transfer.completedNotice" : "transfer.failedNotice",
+            { name: endpointName(job.request.source) }), job.status === "failed");
+        }
+        const endpoints = [job.request.destination, ...(job.request.action === "move" ? [job.request.source] : [])];
+        if (endpoints.some(endpoint => endpoint.kind === "remote" && endpoint.location.remote === activeRef.current)) {
+          window.clearTimeout(refreshTimer.current);
+          refreshTimer.current = window.setTimeout(() => setFileRevision(n => n + 1), 250);
+        }
+      }
+    }).then(setListener);
+    void status.then(reload).catch(e => notify(errorText(e), true));
+    return () => {
+      alive = false;
+      unsubscribers.forEach(fn => fn());
+      window.clearTimeout(refreshTimer.current);
+    };
+  }, [notify]);
+
+  useEffect(() => {
+    if (!accountMenu) return;
+    const outside = (event: PointerEvent) => {
+      if (!accountSwitcher.current?.contains(event.target as Node)) setAccountMenu(false);
+    };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setAccountMenu(false);
+        accountSwitcher.current?.querySelector("button")?.focus();
+      }
+    };
+    window.addEventListener("pointerdown", outside);
+    window.addEventListener("keydown", key);
+    return () => { window.removeEventListener("pointerdown", outside); window.removeEventListener("keydown", key); };
+  }, [accountMenu]);
+
+  async function saveSettings(value: Settings) {
+    const previous = settingsRef.current;
+    const saved = await call<Settings>("save_settings", { settings: value });
+    setSettings(saved);
+    if (saved.executable !== previous?.executable || saved.configPath !== previous?.configPath) {
+      setClipboard(null);
+      await refreshRemotes();
+    }
+  }
+
+  const view = page === "shared" && active?.type !== "drive" ? "drive" : page;
+  const showBrowser = view === "drive" || view === "shared";
+  const browser = active?.type === "drive" ? browserPage : "drive";
+  const title = t(view === "drive" && active && active.type !== "drive" ? "nav.remoteFiles" : `nav.${view}`);
+  const queueLength = jobs.filter(isActive).length;
+
+  return <div className="app">
+    <aside className="sidebar" aria-label={t("nav.workspace")}>
+      <div className="brand"><img className="brand-icon" src={appLogo} alt="" />
+        <strong>AlirDrive</strong>
+      </div>
+      <nav className="side-nav" aria-label={t("nav.main")}>
+        {pages.filter(entry => entry.id !== "shared" || active?.type === "drive").map(({ id, icon: Icon }) =>
+          <button key={id} className={id === view ? "current" : ""} onClick={() => {
+            setPage(id);
+            if (id === "drive" || id === "shared") setBrowserPage(id);
+          }} aria-current={id === view ? "page" : undefined}>
+            <Icon size={18} /><span>{t(id === "drive" && active && active.type !== "drive" ? "nav.remoteFiles" : `nav.${id}`)}</span>
+            {id === "transfers" && queueLength > 0 && <span className="queue-count">{number.format(queueLength)}</span>}
+          </button>)}
+      </nav>
+      <div className="sidebar-bottom">
+        {active && <Storage account={account} loading={accountLoading} />}
+        <div className="account-switcher" ref={accountSwitcher}>
+          <button className="account-trigger" aria-label={t("account.switch")} aria-haspopup="listbox" aria-expanded={accountMenu}
+            onClick={() => remotes.length ? setAccountMenu(value => !value) : setPage("accounts")}>
+            <Avatar account={account} remote={active} />
+            <span className="account-label"><strong title={activeLabel}>
+              {activeLabel}</strong>
+              <small title={account?.identity?.email || translateError(accountError || account?.identityError || "") || undefined}>
+                {account?.identity?.email || t(active ? (active.type === "drive" ? (accountLoading ? "account.checking" : "account.identityUnavailable") : "account.external") : "account.manage")}
+              </small>
+            </span><ChevronDown size={16} />
+          </button>
+          {accountMenu && <div className="account-options" role="listbox" aria-label={t("nav.accounts")} onKeyDown={event => {
+            if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            const options = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')];
+            const index = options.indexOf(document.activeElement as HTMLElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1 :
+              (index + (event.key === "ArrowUp" ? -1 : 1) + options.length) % options.length;
+            options[next]?.focus();
+          }}>
+            {remotes.map(remote => <button key={remote.name} data-account={remote.name} role="option" aria-selected={remote.name === activeName}
+              onClick={() => switchAccount(remote.name)} autoFocus={remote.name === activeName}>
+              <Avatar account={accounts[remote.name]} remote={remote} />
+              <span><strong>{accountLabel(remote, accounts[remote.name], t("account.google"))}</strong>
+                <small title={accounts[remote.name]?.identity?.email || undefined}>{accounts[remote.name]?.identity?.email ||
+                  t(remote.type === "drive" ? "account.identityUnavailable" : "account.external")}</small></span>
+            </button>)}
+          </div>}
+        </div>
+      </div>
+    </aside>
+    <main>
+      <header className="page-header"><h1>{title}</h1>
+      </header>
+      {workspaceError && view !== "drive" && <div className="workspace-error"><ErrorBanner message={workspaceError} onClose={() => setWorkspaceError("")} /></div>}
+      {active && settings && <div className="workspace-browser" hidden={!showBrowser}>
+        <FileBrowser key={active.name + browser + configRevision} account={active} shared={browser === "shared"}
+          settings={settings} enabled={showBrowser} revision={fileRevision} clipboard={clipboard} setClipboard={setClipboard}
+          remotes={remotes} accounts={accounts} notify={notify} />
+      </div>}
+      {!settings && !workspaceError ? <Skeleton label={t("app.loading")} /> :
+        showBrowser ? !active && <Empty icon={workspaceError ? <WifiOff size={36} /> : <Cloud size={36} />} title={t(workspaceError ? "engine.unavailable" : "account.connectFirst")}>
+            {workspaceError && <p>{translateError(workspaceError)}</p>}
+            <button className="primary" onClick={() => setPage(workspaceError ? "settings" : "accounts")}>
+              {t(workspaceError ? "action.openSettings" : "account.manage")}
+            </button>
+          </Empty>
+        : view === "transfers" || view === "history" ? <TransfersPanel jobs={jobs} history={view === "history"}
+          remotes={remotes} accounts={accounts} notify={notify} />
+        : view === "accounts" && settings ? <AccountsPanel remotes={remotes} accounts={accounts} activeName={activeName}
+          refresh={refreshRemotes} refreshAccount={refreshAccount} notify={notify} />
+        : view === "settings" && settings ? <SettingsPanel settings={settings} engine={engine} save={saveSettings} notify={notify} /> : null}
+    </main>
+    <GlobalTransfers jobs={jobs.filter(job => panelIds.has(job.id))} mode={panelMode} setMode={setPanelMode}
+      remotes={remotes} accounts={accounts} notify={notify} viewAll={() => setPage(queueLength ? "transfers" : "history")}
+      clearCompleted={() => setPanelIds(previous => new Set(jobs.filter(job => previous.has(job.id) && job.status !== "completed").map(job => job.id)))} />
+    {toast && <Toast message={toast.message} error={toast.error} onClose={() => setToast(null)} />}
+  </div>;
+}
+
+function Root() {
+  const [language, setLanguage] = useState<Language>("system");
+  return <I18nProvider language={language}><App setLanguage={setLanguage} /></I18nProvider>;
+}
+
+createRoot(document.getElementById("root")!).render(<Root />);

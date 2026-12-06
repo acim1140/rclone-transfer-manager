@@ -1,53 +1,37 @@
-# Rclone Transfer Manager
+# AlirDrive
 
-Lightweight Windows desktop GUI for Rclone, developed by **Muhammad Nazim (acim1140)**. Built with Tauri 2, Rust, React and TypeScript.
+A free, open-source Windows x64 desktop app for managing Google Drive files and transfers. Each installation connects to the user's own cloud accounts. The app runs locally and sends file operations directly to the provider through bundled Rclone.
 
-[Download releases](https://github.com/acim1140/rclone-transfer-manager/releases) · [Windows builds](https://github.com/acim1140/rclone-transfer-manager/actions)
+[Website](https://alirdrive.my.id/) · [Downloads](https://alirdrive.my.id/download) · [Documentation](https://alirdrive.my.id/docs) · [Support](https://alirdrive.my.id/support) · [Privacy](https://alirdrive.my.id/privacy) · [Terms](https://alirdrive.my.id/terms)
 
-## Features — v0.3.1
+## Install
 
-- Browse Google Drive and view storage quota.
-- Upload and download files and folders, preserving folder names.
-- Monitor transfers with progress and logs; cancel running transfers.
-- Configure chunk size and parallel transfers.
-- Switch Google Drive accounts and authenticate through the browser using existing local OAuth configuration.
-- Move selected files and folders to Trash with confirmation.
-- Search the current folder and sort by name, size or date.
-- Responsive desktop layout with Light, Dark and System themes.
-- About page with developer and engine information.
+See the [AlirDrive download page](https://alirdrive.my.id/download) for installer availability. Google restricted-scope verification is pending for public distribution. When a build is available, verify its SHA-256 checksum before installing. The installer includes Rclone v1.76.0 and uses Microsoft's WebView2 runtime. The app is unsigned, so Windows may show an unknown-publisher or SmartScreen prompt. Follow your organization's installation policy.
 
-- Account identity lookup with remote-name fallback when unavailable.
-- Sidebar account switcher and remembered active remote.
-- Post-login application focus and success notification.
-- File context menu, properties and new folder creation.
+## Connect and switch Google Drive accounts
 
-## Installation
+1. Open **Accounts → Add account → Sign in with Google**.
+2. In your default browser, choose your Google account and authorize Drive access.
+3. Return to AlirDrive. Use the sidebar switcher to select an account and see its email and storage. Use **Account details** to add a nickname, and **Refresh account** or **Reconnect** if access needs attention.
 
-1. Install Rclone: `winget install --id Rclone.Rclone -e`.
-2. Restart PowerShell and configure a Google Drive remote using `rclone config`.
-3. Download the Windows installer from Releases when available, or the latest successful Actions artifact.
-4. Run the installer and select your remote.
+Each Google account has its own local credentials, file browser, permissions, and storage information. Official builds use the application's shared Google Desktop client. My Drive and available Shared Drives are shown for the selected account. **Disconnect account** clears a local connection. **Account details → Revoke Google access** also withdraws the Google grant for a connection created with AlirDrive's client. Cloud files stay available.
 
-The installer is unsigned. OAuth credentials and tokens should remain local; never commit your Rclone configuration to GitHub.
+AlirDrive keeps the Windows application data identifier used by Rclone Transfer Manager. Existing settings, identities, managed credentials, and transfer history use the same paths. See [upgrade behavior](docs/development.md#upgrade-from-rclone-transfer-manager).
 
-## Performance
+## Browse and transfer
 
-The GUI uses the same local Rclone engine as the CLI. Equivalent transfer settings should deliver comparable throughput, subject to network and API limits.
+- Navigate with breadcrumbs and folder history. Search and sort the current folder, and switch between list and grid view.
+- Upload files and folders with the Windows picker or drop them from Explorer. Select **Download to…** to choose the destination.
+- Use **Copy** or **Cut**, switch folders or accounts, and **Paste** into the destination. The transfer retains the accounts selected when it was queued.
+- The transfer panel opens in the lower-right corner. Minimize it, close it, or open it again while jobs run. Recent results and logs are available in **History**.
+- Use **Settings → Language** for English, Bahasa Indonesia, or the operating system preference. The interface switches immediately.
 
-## Development
+[Architecture](docs/architecture.md) · [Transfer behavior](docs/transfers.md) · [Known limitations](docs/limitations.md)
 
-Install Node.js 22, Rust MSVC and WebView2.
+## Build and contribute
 
-```powershell
-npm install
-npm run tauri dev
-npm run tauri build
-```
-
-## Limitations
-
-Early-stage software: test with nonessential files first. Automatic updates, persistent transfer history and pause/resume are not implemented. Successful CI builds do not establish runtime correctness.
+See the [Windows development and build guide](docs/development.md), [developer Google configuration](docs/google-oauth.md), [Google verification packet](docs/google-verification.md), and [translation guide](docs/i18n.md). Pushes run Windows checks. A manually dispatched workflow can package an installer and checksum. Official builds require the approved application credentials.
 
 ## License
 
-MIT.
+[MIT](LICENSE). Rclone's license and open-source dependency attributions are provided with the installer.

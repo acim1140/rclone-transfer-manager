@@ -1,29 +1,40 @@
 # Changelog
 
-## 0.3.1 — Preview
+## Unreleased
 
-- Single sidebar account switcher with Google identity labels when available.
-- Compact storage display and refreshed quota after authentication.
+- Run Windows checks on source pushes and package installers only on manual workflow dispatch.
+
+- Improved Windows file-drop targeting and feedback, including drops onto subfolders. Verified native Windows drops containing two files and a folder.
+- Applied application data transfer protections to QA profiles and kept dummy transfer files in a separate directory.
+- Verified system-browser Google sign-in, identity and storage displays, and transfers between two authorized Google Drive accounts.
+- Rebranded the Windows app, installer, icon, metadata, and documentation as AlirDrive and linked the official website.
+- Preserved the existing Windows data identifier. Upgrades can retain the previous implicit Rclone configuration path, alongside existing explicitly configured paths.
+- Added explicit Google grant revocation alongside local account removal.
+- Added a managed Rclone process queue, structured progress, per-file statistics, transfer history, cancellation, retry, and name conflict policies.
+- Added file navigation history, list and grid layouts, a virtualized list, multi-selection, copy/cut/paste, drag-and-drop, native pickers, previews, and confirmation for deletion.
+- Added Google Drive sign-in with the application's Desktop client, the default browser, loopback callback, and PKCE. Connected Google accounts have automatic identifiers and local credentials.
+- Added account name, email, optional profile image, nickname, connection details, account switching, and quota from Google Drive.
+- Added the global transfer panel with queue and progress updates, minimize and restore, completed results, retry, and opening download folders.
+- Added English, Bahasa Indonesia, and System Default, with immediate updates and locale-aware formatting.
+- Isolated the app's default Rclone configuration from the global CLI configuration and protected new managed credentials and cached identities with Windows DPAPI.
+- Added persistent settings for paths, appearance, transfer concurrency, bandwidth, retries, timeouts, and notifications.
+- Added Windows application icon assets, dependency lockfiles, and verified Rclone packaging for the NSIS installer.
+- Added a Windows WebView2 smoke test using isolated dummy remotes.
+- Prefer the bundled engine during startup and share executable discovery across simultaneous requests.
+- Localized account disconnect, transfer speed, Windows picker labels, and configuration errors. Added Windows regression coverage for multi-file selection and Google grant revocation followed by sign-in.
+
+## 0.3.1
+
+- Consolidated the sidebar account switcher and refreshed quota after authentication.
 - Expanded identity response parsing.
-- Runtime identity verification still required.
 
-# Changelog
+## 0.3.0
 
-## 0.3.0 — Preview
+- Added account identity lookup, a sidebar switcher, and a remembered active remote.
+- Added post-login window focus, file context menus, properties, and folder creation.
 
-- Account identity lookup with remote-name fallback when unavailable.
-- Sidebar account switcher and remembered active remote.
-- Post-login application focus and success notification.
-- File context menu, properties and new folder creation.
+## 0.2.0
 
-Unsigned installer; Windows runtime testing remains required.
-
-## 0.2.0 — Preview
-
-- Responsive desktop UI, light/dark/system themes and About page.
-- Account switching and browser authentication using existing OAuth settings.
-- Folder search, sorting and confirmed move-to-Trash.
-- Improved Windows Rclone detection and hidden subprocess consoles.
-- Folder name preservation during transfers.
-
-Requires a configured local Rclone installation. Unsigned Windows installer; runtime testing is still required. Automatic updates and pause/resume are not implemented.
+- Added a responsive desktop layout, Light, Dark, and System themes, and About.
+- Added browser authentication using existing local OAuth settings, Drive Trash with confirmation, folder search, and sorting.
+- Improved Windows Rclone detection and folder-name preservation during transfers.

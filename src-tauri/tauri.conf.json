@@ -1,18 +1,22 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Rclone Transfer Manager",
+  "productName": "AlirDrive",
   "version": "0.3.1",
   "identifier": "io.github.acim1140.rclonetransfermanager",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build && powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-rclone.ps1",
     "frontendDist": "../dist"
   },
   "app": {
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: https://*.googleusercontent.com; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420; img-src 'self' data: https://*.googleusercontent.com; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+    },
     "windows": [
       {
-        "title": "Rclone Transfer Manager",
+        "title": "AlirDrive",
         "width": 1150,
         "height": 750,
         "minWidth": 640,
@@ -22,6 +26,17 @@
   },
   "bundle": {
     "active": true,
+    "homepage": "https://alirdrive.my.id/",
+    "shortDescription": "Cloud storage and transfers for Windows",
+    "icon": ["icons/icon.ico", "icons/32x32.png", "icons/128x128.png"],
+    "resources": { "resources/rclone/": "rclone/" },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "nsis/installer-hooks.nsh"
+      }
+    },
     "targets": [
       "nsis"
     ]

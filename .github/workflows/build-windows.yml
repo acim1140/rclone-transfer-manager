@@ -1,11 +1,16 @@
-name: Build Windows installer
+name: Windows CI
 on:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      official:
+        description: Embed the approved Google Drive desktop client
+        type: boolean
+        default: false
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: false
@@ -18,31 +23,41 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-      - run: npm install
-      - name: Generate Windows application icons
-        shell: pwsh
-        run: |
-          $svg = '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="100" fill="#263b70"/><path d="M140 295h232a65 65 0 0 0 0-130 112 112 0 0 0-210-12 72 72 0 0 0-22 142" fill="#ffffff"/><path d="M256 205v170m-60-60 60 60 60-60" stroke="#7294ff" stroke-width="30" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-          Set-Content -Path app-icon.svg -Value $svg -Encoding utf8
-          npm run tauri -- icon app-icon.svg
-      - run: npm run tauri build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rclone-transfer-manager-windows
-          path: src-tauri/target/release/bundle/nsis/*.exe
-      - name: Publish versioned Windows prerelease
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+      - run: npm ci
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-rclone.ps1
+      - run: npm run typecheck
+      - run: npm run build
+      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: cargo clippy --locked --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+      - name: Build local QA installer
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.official }}
+        run: npm run tauri build
+      - name: Build official installer
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.official }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          RTM_REQUIRE_GOOGLE_OAUTH: "1"
+          RTM_GOOGLE_CLIENT_ID: ${{ secrets.RTM_GOOGLE_CLIENT_ID }}
+          RTM_GOOGLE_CLIENT_SECRET: ${{ secrets.RTM_GOOGLE_CLIENT_SECRET }}
+        run: npm run tauri build
+      - name: Write SHA-256 checksums
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag and package version mismatch" }
-          $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe)
-          if ($files.Count -eq 0) { throw "Installer missing" }
-          $assets = @($files | ForEach-Object { $_.FullName })
-          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --prerelease --title "Rclone Transfer Manager $version" --notes-file CHANGELOG.md
-          if ($LASTEXITCODE -ne 0) { throw "Release failed" }
+          Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | ForEach-Object {
+            $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath ($_.FullName + '.sha256') -Value "$sha256  $($_.Name)" -Encoding ascii
+          }
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: alirdrive-windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.sha256
+          if-no-files-found: error

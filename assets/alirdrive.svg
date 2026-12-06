@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="AlirDrive">
+  <defs>
+    <linearGradient id="surface" x1="116" y1="80" x2="908" y2="970" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#075b78"/>
+      <stop offset="1" stop-color="#092840"/>
+    </linearGradient>
+    <linearGradient id="flow" x1="270" y1="630" x2="755" y2="360" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#70e0ff"/>
+      <stop offset="1" stop-color="#a2ffda"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="233" fill="url(#surface)"/>
+  <path d="M286 622a134 134 0 0 1 61-229 182 182 0 0 1 345 13 118 118 0 0 1 31 228h-75"
+        fill="none" stroke="#f2fbff" stroke-width="49" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M292 671h118c42 0 70-17 98-57l49-69c29-42 60-61 104-61h78m-47-47 47 47-47 47"
+        fill="none" stroke="url(#flow)" stroke-width="47" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M339 747h118c42 0 70-17 96-57l15-22" fill="none" stroke="#71e2ff"
+        stroke-opacity=".66" stroke-width="35" stroke-linecap="round"/>
+</svg>

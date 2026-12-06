@@ -1,11 +1,15 @@
 {
-  "name": "rclone-transfer-manager",
+  "name": "alirdrive",
   "version": "0.3.1",
   "private": true,
+  "description": "AlirDrive Windows desktop client for cloud transfers",
+  "homepage": "https://alirdrive.my.id/",
+  "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
+    "dev": "vite --configLoader runner",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build --configLoader runner",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -20,5 +24,8 @@
     "@types/react-dom": "^19.0.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.0"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true
   }
 }
