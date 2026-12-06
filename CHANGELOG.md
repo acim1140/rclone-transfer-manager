@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.2
+
+- Added Balanced, High Performance, and Low Memory transfer presets and enabled 8 MiB Google Drive chunks. Existing transfer settings and active jobs are preserved.
+- Removed a redundant Rclone process from queue preparation and preserved destination conflict checks and transfer integrity checks.
+- Clarified estimated speed and ETA, added a finalizing state, and reported the measured average after a successful upload.
+- Added repeatable Google Drive upload comparisons with Firefox, Rclone CLI, and AlirDrive, including post-upload hash verification.
+
 - Run Windows checks on source pushes and package installers only on manual workflow dispatch.
 
 - Improved Windows file-drop targeting and feedback, including drops onto subfolders. Verified native Windows drops containing two files and a folder.

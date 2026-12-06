@@ -87,7 +87,7 @@ impl Settings {
             || self.bandwidth_kib > 10_485_760
             || !(1..=10).contains(&self.retries)
             || !(5..=600).contains(&self.timeout_seconds)
-            || ![16, 32, 64, 128, 256].contains(&self.drive_chunk_mib)
+            || ![8, 16, 32, 64, 128, 256].contains(&self.drive_chunk_mib)
         {
             return Err("A transfer setting is outside its allowed range.".into());
         }
@@ -777,6 +777,26 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_upload_chunk_sizes_validate_without_changing_the_default() {
+        assert_eq!(Settings::default().drive_chunk_mib, 32);
+        assert_eq!(Settings::default().bandwidth_kib, 0);
+        for drive_chunk_mib in [8, 16, 32, 64, 128, 256] {
+            assert!(Settings {
+                drive_chunk_mib,
+                ..Settings::default()
+            }
+            .validate()
+            .is_ok());
+        }
+        assert!(Settings {
+            drive_chunk_mib: 12,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+    }
 
     #[test]
     fn location_builds_explicit_drive_overrides_and_rejects_remote_syntax() {

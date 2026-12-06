@@ -24,7 +24,8 @@ Load the [developer Google credentials](google-oauth.md) in the build shell for 
 
 ```powershell
 npm.cmd run tauri build
-$installer = Get-Item src-tauri/target/release/bundle/nsis/AlirDrive_0.3.1_x64-setup.exe
+$version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+$installer = Get-Item ("src-tauri/target/release/bundle/nsis/AlirDrive_" + $version + "_x64-setup.exe")
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash.ToLowerInvariant()
 Set-Content -Encoding ascii -LiteralPath ($installer.FullName + '.sha256') -Value "$hash  $($installer.Name)"
 ```
@@ -43,7 +44,7 @@ NSIS registers AlirDrive under the new product name. An older Windows Programs e
 
 Test the upgrade in a disposable Windows profile with recognizable QA settings and files. Verify the same data path, settings, history and configured accounts after starting AlirDrive.
 
-For a wizard and profile-preservation check, put both v0.3.1 installers in the NSIS output folder and run `powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File scripts/windows-installer-qa.ps1` on an interactive desktop. The runner uses empty program directories, checks the installed executable and Rclone version, and compares existing profile files before and after. With `-UseInstalledLegacy` it uses an existing Rclone Transfer Manager v0.3.1 installation and leaves that program in place. Use a separate Windows account for clean-profile and end-to-end account access checks.
+For a wizard and profile-preservation check, put the Rclone Transfer Manager v0.3.1 installer and the AlirDrive candidate installer in the NSIS output folder. Run `powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File scripts/windows-installer-qa.ps1` on an interactive desktop. The runner uses empty program directories, checks the installed executable and Rclone version, and compares existing profile files before and after. With `-UseInstalledLegacy` it uses an existing Rclone Transfer Manager v0.3.1 installation and leaves that program in place. Use a separate Windows account for clean-profile and end-to-end account access checks.
 
 ## Isolated smoke test
 
@@ -66,6 +67,8 @@ The native dialog can be exercised with `--picker=files`, `--picker=folders`, or
 Load the developer Desktop client using the [OAuth guide](google-oauth.md). Use an authorized Google test account and a separate Windows temporary profile such as `%TEMP%\AlirDrive-LiveQA-example`. Use the profile as `RTM_DEV_DATA_DIR` and put WebView2 data under its `webview` subdirectory. Set the WebView2 DevTools port to `9247` on loopback for this run. Run `node scripts/windows-google-qa.mjs <profile> --connect` and complete consent in the system browser. Run it once per authorized account. The verifier checks the displayed identity, photo when provided, quota, and local encryption without printing account addresses or tokens.
 
 Run `node scripts/windows-google-qa.mjs <profile> --transfer` to upload and download a small fixture and check identical contents. With two connected accounts, it also checks a cross-account copy. Each run creates a uniquely named QA directory in the necessary Drive accounts. It reports the name and leaves the directory available for review. Local transfer fixture files are kept outside the app profile. Close the QA instance to disable its loopback DevTools endpoint.
+
+See [Google Drive upload benchmarks](upload-performance.md) for the paired CLI and desktop workloads, chunk validation, and parallelism tests.
 
 Use `node scripts/windows-google-qa.mjs <profile> --lifecycle` only with two approved QA accounts. It disconnects the first local account, revokes the second account's Google grant, and waits for two browser approvals to restore both. Google's revocation can affect other grants for that account under the same Google Cloud project.
 

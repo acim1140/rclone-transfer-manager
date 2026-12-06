@@ -4,6 +4,7 @@ import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { benchmarkUploads } from "./windows-google-upload-benchmark.mjs";
 
 const profile = resolve(process.argv[2] || ".");
 const mode = process.argv[3] || "--verify";
@@ -211,9 +212,9 @@ async function transfer() {
   async function createFolder(account) {
     await call("new_folder", { location: { remote: account.name, path: "" }, name });
   }
-  async function queue(source, destination) {
+  async function queue(source, destination, directory = false) {
     const baseline = Math.max(0, ...(await call("transfer_jobs")).map(job => job.id));
-    await call("enqueue_transfers", { requests: [{ source, destination, directory: false, action: "copy", conflict: "fail" }] });
+    await call("enqueue_transfers", { requests: [{ source, destination, directory, action: "copy", conflict: "fail" }] });
     const job = await until(async () => (await call("transfer_jobs")).find(job => job.id > baseline && terminal(job)),
       "The Google Drive transfer did not finish.", 90_000);
     assert.equal(job.status, "completed", "The Google Drive transfer did not complete successfully.");
@@ -226,6 +227,17 @@ async function transfer() {
   await queue(remote(source.name, path), local(downloaded));
   assert.equal(await readFile(downloaded, "utf8"), body);
   console.log("PASS Google Drive upload and download with byte-for-byte verification.");
+  const sourceFolder = join(directory, "source-folder");
+  const downloadedFolder = join(directory, "downloaded-folder");
+  await mkdir(join(sourceFolder, "nested"), { recursive: true });
+  await writeFile(join(sourceFolder, "top.txt"), body, { flag: "wx" });
+  await writeFile(join(sourceFolder, "nested", "child.txt"), body + "\nNested file.", { flag: "wx" });
+  const folder = remote(source.name, name + "/fixture-folder");
+  await queue(local(sourceFolder), folder, true);
+  await queue(folder, local(downloadedFolder), true);
+  assert.equal(await readFile(join(downloadedFolder, "top.txt"), "utf8"), body);
+  assert.equal(await readFile(join(downloadedFolder, "nested", "child.txt"), "utf8"), body + "\nNested file.");
+  console.log("PASS Google Drive folder upload and download with nested file verification.");
   if (destination) {
     await createFolder(destination);
     await queue(remote(source.name, path), remote(destination.name, path));
@@ -250,7 +262,16 @@ try {
   else if (mode === "--transfer") await transfer();
   else if (mode === "--verify") await verifyAccounts();
   else if (mode === "--lifecycle") await testLifecycle();
-  else throw new Error("Use --connect, --verify, --transfer or --lifecycle.");
+  else if (mode === "--upload-capacity") {
+    for (const [index, entry] of existing.entries()) {
+      const info = await call("account", { name: entry.name });
+      console.log(JSON.stringify({ account: index + 1, freeBytes: info.quota?.free ?? null, unlimited: info.unlimited }));
+    }
+  }
+  else if (["--upload-benchmark", "--upload-tune", "--upload-comparison"].includes(mode)) {
+    await benchmarkUploads({ profile, engine, accounts: existing, call, evaluate, until,
+      tune: mode === "--upload-tune", compare: mode === "--upload-comparison" });
+  } else throw new Error("Use --connect, --verify, --transfer, --lifecycle, --upload-capacity, --upload-benchmark, --upload-tune or --upload-comparison.");
 } finally {
   socket.close();
 }

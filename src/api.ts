@@ -55,6 +55,7 @@ export type Job = {
   request: Request;
   created: number;
   ended: number | null;
+  elapsedSeconds?: number;
   progress: Progress;
   failedFiles: number;
   logs: string[];

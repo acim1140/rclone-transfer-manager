@@ -24,9 +24,10 @@ AlirDrive keeps the Windows application data identifier used by Rclone Transfer 
 - Upload files and folders with the Windows picker or drop them from Explorer. Select **Download to…** to choose the destination.
 - Use **Copy** or **Cut**, switch folders or accounts, and **Paste** into the destination. The transfer retains the accounts selected when it was queued.
 - The transfer panel opens in the lower-right corner. Minimize it, close it, or open it again while jobs run. Recent results and logs are available in **History**.
+- Open **Settings → Transfers** to choose **Balanced**, **High Performance**, or **Low Memory**. High Performance runs more small files and jobs in parallel. Low Memory uses 8 MiB Drive chunks and limits simultaneous uploads. Active jobs keep their original settings.
 - Use **Settings → Language** for English, Bahasa Indonesia, or the operating system preference. The interface switches immediately.
 
-[Architecture](docs/architecture.md) · [Transfer behavior](docs/transfers.md) · [Known limitations](docs/limitations.md)
+[Architecture](docs/architecture.md) · [Transfer behavior](docs/transfers.md) · [Upload benchmark](docs/upload-performance.md) · [Known limitations](docs/limitations.md)
 
 ## Build and contribute
 

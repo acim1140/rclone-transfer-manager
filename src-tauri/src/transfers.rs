@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -238,6 +238,8 @@ pub struct Job {
     logs: Vec<String>,
     output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    elapsed_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_destination: Option<Endpoint>,
 }
 
@@ -363,6 +365,7 @@ impl Transfers {
                 failed_files: 0,
                 logs: Vec::new(),
                 output: None,
+                elapsed_seconds: None,
                 resolved_destination: None,
             };
             added.push(job.clone());
@@ -484,13 +487,10 @@ pub fn pump(model: &Arc<AppState>, app: &AppHandle) {
     }
 }
 
-fn config_path(engine: &Engine, settings: &Settings) -> Result<String> {
-    let output = engine.capture_args(settings, &["config", "paths"], false)?;
-    String::from_utf8_lossy(&output)
-        .lines()
-        .find_map(|line| line.strip_prefix("Config file: "))
-        .map(str::to_owned)
-        .ok_or_else(|| "Could not identify the active Rclone configuration.".into())
+fn same_config_path(first: &str, second: &str) -> bool {
+    let (first, second) = (Path::new(first), Path::new(second));
+    first == second
+        || matches!((first.canonicalize(), second.canonicalize()), (Ok(first), Ok(second)) if first == second)
 }
 
 fn protect_config(path: &Path, config: &str, folder: bool) -> Result<()> {
@@ -744,6 +744,7 @@ fn execute(
 }
 
 fn run_job(model: Arc<AppState>, app: AppHandle, settings: Settings, job: Job) {
+    let started = Instant::now();
     let mut failed = HashSet::new();
     let result = execute(&model, &app, &settings, &job, &mut failed);
     {
@@ -755,6 +756,7 @@ fn run_job(model: Arc<AppState>, app: AppHandle, settings: Settings, job: Job) {
         }
         if let Some(record) = queue.records.iter_mut().find(|r| r.job.id == job.id) {
             record.job.ended = Some(timestamp());
+            record.job.elapsed_seconds = Some(started.elapsed().as_secs_f64());
             record.job.progress.transferring = None;
             record.job.status = if cancelled {
                 log(&mut record.job, "Transfer cancelled.".into());
@@ -825,8 +827,13 @@ async fn enqueue(
         if requests.is_empty() || requests.len() > MAX_ACTIVE {
             return Err("Select between 1 and 1000 items.".into());
         }
-        let config = config_path(&model.engine, &settings)?;
-        if original_config.is_some_and(|original| original != config) {
+        // The engine passes this exact path to every Rclone command.
+        let config = model
+            .engine
+            .config_path(&settings)
+            .to_str()
+            .ok_or("Could not identify the active Rclone configuration.")?;
+        if original_config.is_some_and(|original| !same_config_path(&original, config)) {
             return Err(
                 "Switch to the original Rclone configuration before retrying this transfer.".into(),
             );
@@ -836,7 +843,7 @@ async fn enqueue(
             request.validate()?;
             for endpoint in [&request.source, &request.destination] {
                 if let Endpoint::Local { path } = endpoint {
-                    protect_config(Path::new(path), &config, request.directory)?;
+                    protect_config(Path::new(path), config, request.directory)?;
                     protect_app_data(Path::new(path), &model.data_dir, request.directory)?;
                 } else if let Some(location) = endpoint.remote() {
                     if !remotes.iter().any(|r| {
@@ -848,7 +855,7 @@ async fn enqueue(
                 }
             }
         }
-        let added = model.queue.push(requests, &config)?;
+        let added = model.queue.push(requests, config)?;
         for job in &added {
             publish(&app, job);
         }
@@ -984,6 +991,21 @@ pub async fn open_download_location(state: State<'_, Arc<AppState>>, id: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_history_config_paths_remain_compatible_with_the_explicit_config() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config = root.join("Cargo.toml");
+        let previous = root.join("src").join("..").join("Cargo.toml");
+        assert!(same_config_path(
+            config.to_str().unwrap(),
+            previous.to_str().unwrap()
+        ));
+        assert!(!same_config_path(
+            config.to_str().unwrap(),
+            root.join("tauri.conf.json").to_str().unwrap()
+        ));
+    }
 
     fn remote(path: &str) -> Endpoint {
         Endpoint::Remote {

@@ -10,9 +10,10 @@ $bundles = Join-Path $repo 'src-tauri\target\release\bundle\nsis'
 $target = (Resolve-Path -LiteralPath (Join-Path $repo 'src-tauri\target')).Path
 $root = Join-Path $target ('qa-nsis-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))
 $reg = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+$candidateVersion = (Get-Content -LiteralPath (Join-Path $repo 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
 $entries = @(
-    @{ Name = 'Rclone Transfer Manager'; Binary = 'rclone-transfer-manager.exe'; Directory = (Join-Path $root 'legacy') },
-    @{ Name = 'AlirDrive'; Binary = 'alirdrive.exe'; Directory = (Join-Path $root 'alirdrive') }
+    @{ Name = 'Rclone Transfer Manager'; Version = '0.3.1'; Binary = 'rclone-transfer-manager.exe'; Directory = (Join-Path $root 'legacy') },
+    @{ Name = 'AlirDrive'; Version = $candidateVersion; Binary = 'alirdrive.exe'; Directory = (Join-Path $root 'alirdrive') }
 )
 $existingLegacy = $null
 foreach ($entry in $entries) {
@@ -117,7 +118,7 @@ function Invoke-WizardPage($process, $entry) {
 
 function Install-QA($entry) {
     $entry.ConfirmedDirectory = $false
-    $installer = Join-Path $bundles ($entry.Name + '_0.3.1_x64-setup.exe')
+    $installer = Join-Path $bundles ($entry.Name + '_' + $entry.Version + '_x64-setup.exe')
     if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Installer unavailable: $($entry.Name)" }
     if (Test-Path -LiteralPath $entry.Directory) { throw 'Expected an unused program directory.' }
     $process = Start-Process -FilePath $installer -ArgumentList ("/D=" + $entry.Directory) -PassThru

@@ -39,19 +39,28 @@ export function Storage({ account, loading = false }: { account?: Account; loadi
   </div>;
 }
 
+function isUpload(job: Job) {
+  return job.request.source.kind === "local" && job.request.destination.kind === "remote";
+}
+
+function finishingTransfer(job: Job) {
+  const { bytes, totalBytes } = job.progress;
+  return isUpload(job) && job.status === "running" && totalBytes > 0 && bytes >= totalBytes;
+}
+
 function TransferSummary({ jobs }: { jobs: Job[] }) {
   const { t, percent, bytes } = useI18n();
   const active = jobs.filter(isActive);
   const queued = active.filter(job => job.status === "queued").length;
-  const known = jobs.every(job => job.progress.totalBytes > 0);
+  const known = jobs.every(job => job.progress.totalBytes > 0 && !finishingTransfer(job));
   const fraction = known && jobs.length ? jobs.reduce((sum, job) => sum + job.progress.bytes, 0) /
     jobs.reduce((sum, job) => sum + job.progress.totalBytes, 0) : null;
-  const speed = active.reduce((sum, job) => sum + job.progress.speed, 0);
+  const speed = active.reduce((sum, job) => sum + (finishingTransfer(job) ? 0 : job.progress.speed), 0);
   if (!active.length) return null;
   return <div className="transfer-overview">
     <div><strong>{t("transfer.active", { count: active.length })}</strong>
       {!!queued && <span>{t("transfer.queueCount", { count: queued })}</span>}
-      {speed > 0 && <span>{t("transfer.speed", { amount: bytes(speed) })}</span>}
+      {speed > 0 && <span title={t("transfer.speedHint")}>{t("transfer.speed", { amount: bytes(speed) })}</span>}
       {fraction != null && <span>{percent.format(fraction)}</span>}</div>
     <ProgressBar label={t("transfer.overall")} value={fraction == null ? null : fraction * 100} />
   </div>;
@@ -62,7 +71,11 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
   const [pending, setPending] = useState(false);
   const { progress: p, status } = job;
   const name = endpointName(job.request.source);
-  const fraction = p.totalBytes > 0 ? Math.min(1, p.bytes / p.totalBytes) : null;
+  const finishing = finishingTransfer(job);
+  const fraction = !finishing && p.totalBytes > 0 ? Math.min(1, p.bytes / p.totalBytes) : null;
+  const seconds = job.elapsedSeconds ?? 0;
+  const effectiveSpeed = isUpload(job) && status === "completed" && p.bytes > 0 &&
+    p.errors === 0 && !job.logs.length && seconds > 0 ? p.bytes / seconds : null;
   const verb = job.request.action === "move" ? "transfer.move" : job.request.source.kind === "local" ? "transfer.upload"
     : job.request.destination.kind === "local" ? "transfer.download" : "transfer.copy";
   function label(endpoint: Endpoint) {
@@ -86,7 +99,7 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
     <div className="transfer-title">
       {!compact && <div className="transfer-icon"><ArrowRight size={20} /></div>}
       <div className="transfer-name"><strong title={name}>{name}</strong><small title={route}>{route}</small></div>
-      <span className={"job-state " + status}>{t(`transfer.${status}`)}</span>
+      <span className={"job-state " + status}>{t(finishing ? "transfer.finishing" : `transfer.${status}`)}</span>
       {isActive(job) && <IconButton label={t("transfer.cancel", { name })} disabled={pending}
         onClick={() => void action("cancel_transfer")}><X size={17} /></IconButton>}
       {(status === "failed" || status === "cancelled" || status === "interrupted") && <IconButton
@@ -97,8 +110,10 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
     <div className="transfer-meta">
       {fraction != null && <span>{percent.format(fraction)}</span>}
       {(status === "running" || p.totalBytes > 0) && <span>{bytes(p.bytes)} / {bytes(p.totalBytes || null)}</span>}
-      {status === "running" && <>{p.speed > 0 && <span>{t("transfer.speed", { amount: bytes(p.speed) })}</span>}
-        {p.eta != null && <span><Clock3 size={13} /> {duration(p.eta)}</span>}</>}
+      {status === "running" && !finishing && <>{p.speed > 0 && <span title={t("transfer.speedHint")}>{t("transfer.speed", { amount: bytes(p.speed) })}</span>}
+        {p.eta != null && p.eta > 0 && p.bytes > 0 &&
+          <span title={t("transfer.etaHint")}><Clock3 size={13} /> {duration(p.eta)}</span>}</>}
+      {effectiveSpeed != null && <span>{t("transfer.effectiveSpeed", { amount: bytes(effectiveSpeed) })}</span>}
       {!!(p.totalTransfers || p.transfers) && <span>{p.totalTransfers
         ? t("transfer.filesTotal", { count: p.transfers, total: p.totalTransfers }) : t("transfer.files", { count: p.transfers })}</span>}
       {job.failedFiles > 0 && <span className="danger-text">{t("transfer.failedFiles", { count: job.failedFiles })}</span>}
@@ -110,7 +125,8 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
     </div>
     {!compact && p.transferring?.map((file, index) => <div className="file-progress" key={file.name + index}>
       <span title={file.name}>{file.name}</span><span>{bytes(file.bytes)} / {bytes(file.size)}</span>
-      <ProgressBar label={t("transfer.progress", { name: file.name })} value={file.size > 0 ? file.percentage : null} />
+      <ProgressBar label={t("transfer.progress", { name: file.name })}
+        value={file.size > 0 && (!isUpload(job) || file.bytes < file.size) ? file.percentage : null} />
     </div>)}
     {!!job.logs.length && <details className="log-details"><summary>{t("transfer.log")}</summary><pre>{job.logs.map(error).join("\n")}</pre></details>}
   </article>;
@@ -309,6 +325,12 @@ export function AccountsPanel({ remotes, activeName, accounts, refresh, refreshA
   </div>;
 }
 
+const transferPresets = [
+  { id: "balanced", label: "settings.presetBalanced", values: { concurrency: 2, filesPerJob: 4, driveChunkMib: 32 } },
+  { id: "high", label: "settings.presetHigh", values: { concurrency: 4, filesPerJob: 8, driveChunkMib: 32 } },
+  { id: "lowMemory", label: "settings.presetLowMemory", values: { concurrency: 1, filesPerJob: 2, driveChunkMib: 8 } },
+] as const;
+
 const numericFields = [
   { key: "concurrency", label: "settings.concurrency", min: 1, max: 8 },
   { key: "filesPerJob", label: "settings.filesPerJob", min: 1, max: 16 },
@@ -387,9 +409,25 @@ export function SettingsPanel({ settings, engine, save, notify }: {
           onChange={e => change("autoShowTransfers", e.target.checked)} /></label>
       </section>
       <section><h2>{t("nav.transfers")}</h2>
+        <label className="setting-row">{t("settings.transferPreset")}
+          <select value={transferPresets.find(({ values }) => draft.concurrency === values.concurrency &&
+            draft.filesPerJob === values.filesPerJob && draft.driveChunkMib === values.driveChunkMib)?.id ?? "custom"}
+            onChange={event => {
+              const preset = transferPresets.find(({ id }) => id === event.target.value);
+              if (preset) setDraft(previous => ({ ...previous, ...preset.values }));
+            }}>
+            <option value="custom" disabled>{t("settings.presetCustom")}</option>
+            {transferPresets.map(({ id, label }) => <option key={id} value={id}>{t(label)}</option>)}
+          </select>
+        </label>
         {numericFields.map(field => <label className="setting-row" key={field.key}>{t(field.label)}
           <input type="number" required min={field.min} max={field.max} value={Number.isNaN(draft[field.key]) ? "" : draft[field.key]}
             onChange={e => change(field.key, e.target.valueAsNumber)} /></label>)}
+        <label className="setting-row">{t("settings.chunk")}
+          <select aria-describedby="drive-chunk-help" value={draft.driveChunkMib} onChange={e => change("driveChunkMib", Number(e.target.value))}>
+            {[8, 16, 32, 64, 128, 256].map(size => <option key={size} value={size}>{number.format(size)} MiB</option>)}
+          </select></label>
+        <p id="drive-chunk-help" className="muted">{t("settings.chunkMemory")}</p>
       </section>
       <section><h2>{t("settings.advanced")}</h2>
         {([
@@ -400,16 +438,12 @@ export function SettingsPanel({ settings, engine, save, notify }: {
           <div><input id={key} value={draft[key]} placeholder={hint} onChange={e => change(key, e.target.value)} maxLength={32768} />
             <IconButton label={t("settings.browse", { name: t(label) })} onClick={() => void browse(key, picker)}><FolderOpen size={17} /></IconButton></div>
         </div>)}
-        <label className="setting-row">{t("settings.chunk")}
-          <select value={draft.driveChunkMib} onChange={e => change("driveChunkMib", Number(e.target.value))}>
-            {[16, 32, 64, 128, 256].map(size => <option key={size} value={size}>{number.format(size)} MiB</option>)}
-          </select></label>
         <button type="button" onClick={() => void showLogs()}>{t("settings.showLogs")}</button>
       </section>
       <div className="settings-actions"><button className="primary" disabled={!changed || saving}>{saving && <Spinner />}{t("settings.save")}</button></div>
     </form>
     <section><h2>{t("settings.about")}</h2>
-      <p>AlirDrive {engine?.appVersion ?? "0.3.1"} · {engine?.version ?? t("engine.unavailable")}</p>
+      <p>AlirDrive {engine?.appVersion ?? "0.3.2"} · {engine?.version ?? t("engine.unavailable")}</p>
       <p>{t("settings.license")} · Muhammad Nazim (acim1140)</p>
       <div className="button-group">
         {aboutLinks.map(([link, label]) => <button key={link} onClick={() => void call("open_link", { link }).catch(e => notify(errorText(e), true))}>

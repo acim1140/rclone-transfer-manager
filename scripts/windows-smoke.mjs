@@ -241,7 +241,8 @@ try {
       const job = await until(async () => (await jobs()).find(entry => entry.id > baseline &&
         entry.request.destination.kind === "remote" &&
         entry.request.destination.location.remote === "fixture-a" &&
-        entry.request.destination.location.path === "docs/" + fixture.source), "Native file drop onto the QA folder", 90_000);
+        entry.request.destination.location.path === "docs/" + fixture.source), "Native file drop onto the QA folder",
+      automated ? 90_000 : 300_000);
       assert.equal((await finish(job.id)).status, "completed");
       assert.equal(await read(join(first, "docs", fixture.destination)), payload);
     }
@@ -252,9 +253,14 @@ try {
     const records = await jobs();
     assert(records.length >= 8 && records.some(job => job.status === "cancelled") && records.some(job => job.status === "failed"));
     assert(records.every(job => terminal(job.status)));
-    assert.equal((await call("get_settings")).theme, "system");
-    assert.equal((await call("get_settings")).language, "system");
-    console.log("PASS persisted settings and transfer history after restart");
+    const settings = await call("get_settings");
+    assert.equal(settings.theme, "system");
+    assert.equal(settings.language, "system");
+    assert.equal(settings.concurrency, 4);
+    assert.equal(settings.filesPerJob, 8);
+    assert.equal(settings.driveChunkMib, 32);
+    assert.equal(settings.bandwidthKib, 0);
+    console.log("PASS persisted settings, High Performance preset, and transfer history after restart");
   } else if (process.argv.includes("--large")) {
     const folder = "many-files-" + Date.now();
     const directory = join(first, folder);
@@ -340,6 +346,26 @@ try {
     for (const link of ["Website", "Downloads", "Documentation", "Support", "Privacy policy", "Terms of service"]) {
       await contains(link);
     }
+    const savedTransferSettings = await call("get_settings");
+    for (const [value, jobs, files, chunk] of [
+      ["lowMemory", 1, 2, 8], ["high", 4, 8, 32], ["balanced", 2, 4, 32],
+    ]) {
+      await evaluate(`(() => {
+        const select = document.querySelector('.settings-page option[value="lowMemory"]').parentElement;
+        select.value = ${quote(value)};
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await until(() => evaluate("!document.querySelector('.settings-actions button').disabled"), "preset draft changed");
+      await click(".settings-actions button");
+      await until(async () => {
+        const saved = await call("get_settings");
+        return saved.concurrency === jobs && saved.filesPerJob === files && saved.driveChunkMib === chunk &&
+          saved.bandwidthKib === savedTransferSettings.bandwidthKib;
+      }, "transfer preset persisted");
+      await until(() => evaluate("document.querySelector('.settings-actions button').disabled"), "preset save completed");
+    }
+    await call("save_settings", { settings: savedTransferSettings });
+    console.log("PASS the three transfer presets, including 8 MiB chunks and preserved bandwidth");
     const changeLanguage = value => evaluate(`(() => {
       const select = [...document.querySelectorAll('.settings-page select')].find(node => node.options[1]?.value === 'en');
       select.value = ${quote(value)};
@@ -391,13 +417,19 @@ try {
     }
 
     const uploaded = name + "/upload.txt";
-    await complete(operation(local(join(root, "upload.txt")), remote(a(uploaded))));
+    const upload = await complete(operation(local(join(root, "upload.txt")), remote(a(uploaded))));
+    assert(upload.elapsedSeconds > 0);
+    await until(() => evaluate("[...document.querySelectorAll('.transfer-meta')].some(node => node.textContent.includes('Average '))"),
+      "completed upload average shown in the transfer panel");
     assert.equal(await read(join(first, uploaded)), "Local upload fixture");
     await complete(operation(remote(a(uploaded)), local(join(downloads, name + ".txt"))));
     assert.equal(await read(join(downloads, name + ".txt")), "Local upload fixture");
     await complete(operation(local(join(first, "docs")), remote(b(name + "/folder")), { directory: true }));
     await complete(operation(remote(b(name + "/folder")), local(join(downloads, name)), { directory: true }));
     assert.equal(await read(join(downloads, name, "readme.txt")), preview.data);
+    const [collision] = await submit([operation(local(join(root, "upload.txt")), remote(a(uploaded)), { conflict: "fail" })]);
+    assert.equal((await finish(collision.id)).status, "failed");
+    assert.equal(await read(join(first, uploaded)), "Local upload fixture");
     await complete(operation(remote(a(uploaded)), remote(b(name + "/copied.txt"))));
     assert.equal(await read(join(second, name, "copied.txt")), "Local upload fixture");
     await complete(operation(remote(b(name + "/copied.txt")), remote(b(name + "/renamed.txt")), { action: "move", conflict: "fail" }));
@@ -424,6 +456,13 @@ try {
       return values.filter(job => job.status === "running").length === 2 &&
         values.filter(job => job.status === "queued").length === 1 && values.some(job => job.progress.transferring?.length);
     }, "2 concurrent transfers with file-level statistics and a queued transfer");
+    const activeBeforePreset = (await jobs()).filter(job => batch.some(entry => entry.id === job.id) && job.status === "running");
+    await call("save_settings", { settings: { ...settings, concurrency: 1, filesPerJob: 2, driveChunkMib: 8, bandwidthKib: 32 } });
+    await until(async () => {
+      const active = (await jobs()).filter(job => activeBeforePreset.some(entry => entry.id === job.id));
+      return active.length === 2 && active.every(job => job.status === "running") &&
+        active.some(job => job.progress.bytes > activeBeforePreset.find(before => before.id === job.id).progress.bytes);
+    }, "active uploads continue with their original jobs after applying the low memory preset");
     await until(() => evaluate("Boolean(document.querySelector('.global-transfer-list'))"), "global transfer panel opens");
     await click('button[aria-label="Minimize transfer progress"]');
     assert.equal(await evaluate("Boolean(document.querySelector('.global-transfer-list'))"), false);
@@ -471,6 +510,8 @@ try {
     } else {
       throw new Error("The network failure fixture is unavailable");
     }
+    const persisted = await call("get_settings");
+    await call("save_settings", { settings: { ...persisted, concurrency: 4, filesPerJob: 8, driveChunkMib: 32, bandwidthKib: 0 } });
     assert.equal(runtimeErrors.length, 0, runtimeErrors.join("\n"));
     console.log("PASS no WebView2 JavaScript exceptions or browser error log entries");
   }
