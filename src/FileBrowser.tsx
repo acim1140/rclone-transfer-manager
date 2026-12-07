@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpFromLine, ChevronRight, ClipboardPaste,
-  Copy, File, Folder, FolderOpen, FolderPlus, HardDrive, Info, LayoutGrid, List, Pencil,
+  Copy, FolderOpen, FolderPlus, HardDrive, Info, LayoutGrid, List, Pencil,
   RefreshCw, Scissors, Search, Share2, Trash2,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -13,6 +13,7 @@ import {
 import { Empty, ErrorBanner, IconButton, Modal, Skeleton, Spinner } from "./ui";
 import { useI18n } from "./i18n";
 import { Thumbnail } from "./Thumbnails";
+import { FileKindIcon } from "./FileKindIcon";
 
 const DrivePreview = lazy(() => import("./DrivePreview").then(module => ({ default: module.DrivePreview })));
 const SharingDialog = lazy(() => import("./SharingDialog").then(module => ({ default: module.SharingDialog })));
@@ -46,7 +47,7 @@ const ROW_HEIGHT = 42;
 const OVERSCAN = 12;
 
 const keyOf = (item: FileItem) => item.ID || item.Path;
-const formatName = (item: FileItem) => item.IsDir ? <Folder className="folder-icon" size={19} /> : <File size={19} />;
+const formatName = (item: FileItem) => <FileKindIcon name={item.Name} directory={item.IsDir} mime={item.MimeType} size={19} />;
 
 export const FileBrowser = memo(function FileBrowser({ account, remotes, accounts, shared, settings, enabled, transferActive, revision, clipboard, setClipboard, notify }: Props) {
   const { t, bytes, dateTime, locale, indonesian } = useI18n();
