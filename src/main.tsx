@@ -7,7 +7,7 @@ import {
   type Account, type Clipboard, type EngineInfo, type Job, type Remote, type Settings,
 } from "./api";
 import { FileBrowser } from "./FileBrowser";
-import { AccountsPanel, Avatar, GlobalTransfers, SettingsPanel, Storage, TransfersPanel, type PanelMode } from "./Panels";
+import { AccountsPanel, Avatar, GlobalTransfers, NetworkMonitor, SettingsPanel, Storage, TransfersPanel, type PanelMode } from "./Panels";
 import { I18nProvider, useI18n, type Language } from "./i18n";
 import { Empty, ErrorBanner, Skeleton, Toast } from "./ui";
 import appLogo from "../assets/alirdrive.svg";
@@ -277,6 +277,7 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
     </aside>
     <main>
       <header className="page-header"><h1>{title}</h1>
+        {view === "transfers" && settings && <NetworkMonitor />}
       </header>
       {workspaceError && view !== "drive" && <div className="workspace-error"><ErrorBanner message={workspaceError} onClose={() => setWorkspaceError("")} /></div>}
       {active && settings && <div className="workspace-browser" hidden={!showBrowser}>
