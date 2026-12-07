@@ -1,8 +1,11 @@
 mod accounts;
+mod drive_api;
 mod engine;
 mod files;
 mod google;
 mod local_secrets;
+mod media;
+mod sharing;
 mod transfers;
 
 use engine::{Engine, Result, Settings};
@@ -23,6 +26,9 @@ pub struct AppState {
     picker_active: Mutex<()>,
     login: Mutex<Option<Arc<google::Login>>>,
     identities: Mutex<accounts::IdentityCache>,
+    drive: drive_api::DriveApi,
+    media: media::Media,
+    sharing: tokio::sync::Mutex<()>,
     queue: transfers::Transfers,
     data_dir: PathBuf,
     log_write: Mutex<()>,
@@ -92,6 +98,11 @@ async fn engine_info(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<
 }
 
 #[tauri::command]
+async fn network_adapters() -> Result<Vec<network::NetworkAdapter>> {
+    blocking(network::discover_adapters).await
+}
+
+#[tauri::command]
 fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
     state.settings.lock().clone()
 }
@@ -122,6 +133,15 @@ async fn save_settings(
         engine::write_json(&model.data_dir.join("settings.json"), &settings)?;
         *stored = settings.clone();
         drop(stored);
+        if path_changed {
+            model.drive.reset();
+            model.media.reset();
+        } else {
+            model.media.trim_cache(settings.preview_cache_mib);
+            if settings.prioritize_transfers && model.queue.has_work() {
+                model.media.suspend();
+            }
+        }
         transfers::pump(&model, &app);
         Ok(settings)
     })
@@ -274,6 +294,14 @@ fn open_link(link: Link) -> Result<()> {
     google::open_browser(url)
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -319,10 +347,17 @@ pub fn run() {
                 picker_active: Mutex::new(()),
                 login: Mutex::new(None),
                 identities: Mutex::new(accounts::load_identities(&data_dir)),
+                drive: drive_api::DriveApi::for_qa(
+                    app.config().identifier == "io.github.acim1140.rclonetransfermanager.featureqa",
+                ),
+                media: media::Media::default(),
+                sharing: tokio::sync::Mutex::new(()),
                 queue,
                 data_dir,
                 log_write: Mutex::new(()),
             });
+            let removed = transfers::clean_stale_worker_lists(&state.data_dir);
+            if removed > 0 { state.record_log(&format!("Removed {removed} stale worker list directories")); }
             if let Some(message) = settings_warning {
                 state.record_log(message);
             }
@@ -333,7 +368,47 @@ pub fn run() {
                 state.record_log(&message);
             }
             app.manage(state);
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState};
+            let open = MenuItem::with_id(app, "tray-open", "Open AlirDrive", true, None::<&str>)?;
+            let exit = MenuItem::with_id(app, "tray-exit", "Exit AlirDrive", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &exit])?;
+            let icon = app.default_window_icon().ok_or("Missing application icon")?.clone();
+            TrayIconBuilder::with_id("alirdrive-background-tray")
+                .icon(icon)
+                .tooltip("AlirDrive - background transfers")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray-open" => show_main_window(app),
+                    "tray-exit" => {
+                        let state = app.state::<Arc<AppState>>();
+                        if state.queue.has_work() {
+                            let answer = rfd::MessageDialog::new()
+                                .set_title("AlirDrive")
+                                .set_description("Transfers are still pending or running. Exit and interrupt them?")
+                                .set_buttons(rfd::MessageButtons::YesNo)
+                                .show();
+                            if answer != rfd::MessageDialogResult::Yes { return; }
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if window.hide().is_ok() { api.prevent_close(); }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             accounts::remotes,
@@ -348,13 +423,22 @@ pub fn run() {
             files::new_folder,
             files::delete_items,
             files::preview,
+            sharing::share_details,
+            sharing::share_change,
+            media::drive_preview,
+            media::drive_thumbnail,
+            media::close_preview,
+            media::preview_qa_metrics,
             files::inspect_local,
             transfers::transfer_jobs,
+            transfers::delete_transfer_history,
             transfers::enqueue_transfers,
             transfers::cancel_transfer,
+            transfers::pause_transfer,
             transfers::retry_transfer,
             transfers::open_download_location,
             engine_info,
+            network_adapters,
             get_settings,
             save_settings,
             pick_paths,
@@ -369,6 +453,7 @@ pub fn run() {
             if let Some(login) = state.login.lock().as_ref() {
                 login.cancel();
             }
+            state.media.reset();
             state.engine.shutdown();
             if let Err(error) = state.queue.interrupt_on_exit() {
                 state.record_log(&error);
@@ -376,3 +461,5 @@ pub fn run() {
         }
     });
 }
+
+mod network;

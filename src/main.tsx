@@ -165,7 +165,7 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
       const tracked = active.has(job.id);
       if (isActive(job)) {
         if (!tracked) {
-          if (!active.size && (settingsRef.current?.autoShowTransfers ?? true)) {
+          if (job.status === "queued" && (settingsRef.current?.autoShowTransfers ?? true)) {
             setPanelMode(mode => mode === "closed" ? "open" : mode);
           }
           active.add(job.id);
@@ -281,7 +281,7 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
       {workspaceError && view !== "drive" && <div className="workspace-error"><ErrorBanner message={workspaceError} onClose={() => setWorkspaceError("")} /></div>}
       {active && settings && <div className="workspace-browser" hidden={!showBrowser}>
         <FileBrowser key={active.name + browser + configRevision} account={active} shared={browser === "shared"}
-          settings={settings} enabled={showBrowser} revision={fileRevision} clipboard={clipboard} setClipboard={setClipboard}
+          settings={settings} enabled={showBrowser} transferActive={queueLength > 0} revision={fileRevision} clipboard={clipboard} setClipboard={setClipboard}
           remotes={remotes} accounts={accounts} notify={notify} />
       </div>}
       {!settings && !workspaceError ? <Skeleton label={t("app.loading")} /> :
@@ -292,14 +292,18 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
             </button>
           </Empty>
         : view === "transfers" || view === "history" ? <TransfersPanel jobs={jobs} history={view === "history"}
-          remotes={remotes} accounts={accounts} notify={notify} />
+          remotes={remotes} accounts={accounts} notify={notify} onDelete={async ids => {
+            const removed = new Set(await call<number[]>("delete_transfer_history", { ids }));
+            setJobs(previous => previous.filter(job => !removed.has(job.id)));
+            setPanelIds(previous => new Set([...previous].filter(id => !removed.has(id))));
+          }} />
         : view === "accounts" && settings ? <AccountsPanel remotes={remotes} accounts={accounts} activeName={activeName}
           refresh={refreshRemotes} refreshAccount={refreshAccount} notify={notify} />
         : view === "settings" && settings ? <SettingsPanel settings={settings} engine={engine} save={saveSettings} notify={notify} /> : null}
     </main>
-    <GlobalTransfers jobs={jobs.filter(job => panelIds.has(job.id))} mode={panelMode} setMode={setPanelMode}
+    {view !== "transfers" && <GlobalTransfers jobs={jobs.filter(job => panelIds.has(job.id))} mode={panelMode} setMode={setPanelMode}
       remotes={remotes} accounts={accounts} notify={notify} viewAll={() => setPage(queueLength ? "transfers" : "history")}
-      clearCompleted={() => setPanelIds(previous => new Set(jobs.filter(job => previous.has(job.id) && job.status !== "completed").map(job => job.id)))} />
+      clearCompleted={status => setPanelIds(previous => new Set(jobs.filter(job => previous.has(job.id) && (isActive(job) || (status !== "all" && job.status !== status))).map(job => job.id)))} />}
     {toast && <Toast message={toast.message} error={toast.error} onClose={() => setToast(null)} />}
   </div>;
 }

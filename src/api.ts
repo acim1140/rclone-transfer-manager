@@ -12,10 +12,14 @@ export type Settings = {
   concurrency: number;
   filesPerJob: number;
   bandwidthKib: number;
+  networkBind: string;
   retries: number;
   timeoutSeconds: number;
   driveChunkMib: number;
   notifications: boolean;
+  prioritizeTransfers: boolean;
+  previewThumbnails: boolean;
+  previewCacheMib: number;
 };
 export type EngineInfo = { version: string; executable: string; configPath: string; appVersion: string };
 export type Remote = { name: string; type: string; source: string; description: string };
@@ -31,13 +35,14 @@ export type Account = {
 export type SharedDrive = { id: string; name: string };
 export type Location = { remote: string; path: string; driveId?: string };
 export type FileItem = { Path: string; Name: string; Size: number; IsDir: boolean; ModTime: string; MimeType: string; ID: string };
+export type DriveItem = { remote: string; id: string };
 export type LocalItem = { path: string; name: string; directory: boolean };
 export type Preview = { mime: string; data: string };
 export type Endpoint = { kind: "local"; path: string } | { kind: "remote"; location: Location };
 export type Conflict = "skip" | "overwrite" | "rename" | "fail";
 export type Action = "copy" | "move";
 export type Request = { source: Endpoint; destination: Endpoint; directory: boolean; action: Action; conflict: Conflict };
-export type Status = "queued" | "preparing" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+export type Status = "queued" | "preparing" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "paused";
 export type FileProgress = { name: string; bytes: number; size: number; percentage: number; speed: number; eta: number | null };
 export type Progress = {
   bytes: number;
@@ -71,7 +76,7 @@ export const remoteEndpoint = (location: Location): Endpoint => ({ kind: "remote
 export const localEndpoint = (path: string): Endpoint => ({ kind: "local", path });
 export const join = (...parts: string[]) => parts.filter(Boolean).join("/");
 export const localJoin = (folder: string, name: string) => folder.replace(/[\\/]+$/, "") + "\\" + name;
-export const isActive = (job: Job) => job.status === "queued" || job.status === "preparing" || job.status === "running";
+export const isActive = (job: Job) => job.status === "queued" || job.status === "preparing" || job.status === "running" || job.status === "paused";
 export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export function accountLabel(remote: Remote | undefined, account: Account | undefined, fallback: string) {
@@ -82,3 +87,23 @@ export function endpointName(endpoint: Endpoint) {
   if (endpoint.kind === "local") return endpoint.path.split(/[\\/]/).at(-1) || endpoint.path;
   return endpoint.location.path.split("/").at(-1) || endpoint.location.remote;
 }
+
+
+export type NetworkAdapter = {
+  id: string;
+  name: string;
+  description: string;
+  ipv4: string[];
+  gateway: string | null;
+  interfaceType: number;
+  connected: boolean;
+  eligible: boolean;
+  transmitLinkSpeed: number;
+  receiveLinkSpeed: number;
+  metric: number;
+  receivedBytes: number | null;
+  sentBytes: number | null;
+};
+
+export const getNetworkAdapters = () =>
+  call<NetworkAdapter[]>("network_adapters");

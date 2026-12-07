@@ -13,7 +13,7 @@ const largeMiB = chunk => chunk <= 32 ? 33 : chunk + 1;
 const probeScript = join(dirname(fileURLToPath(import.meta.url)), "windows-upload-probe.ps1");
 const firefoxScript = join(dirname(probeScript), "windows-firefox-upload-qa.ps1");
 
-function probe(mode, args) {
+export function probe(mode, args) {
   const script = mode === "firefox" ? [firefoxScript] : [probeScript, "-Mode", mode];
   const child = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ...script,
     ...args], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });

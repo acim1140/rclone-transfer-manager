@@ -29,6 +29,8 @@ AlirDrive keeps the Windows application data identifier used by Rclone Transfer 
 
 [Architecture](docs/architecture.md) · [Transfer behavior](docs/transfers.md) · [Upload benchmark](docs/upload-performance.md) · [Known limitations](docs/limitations.md)
 
+The local sharing and preview feature branch adds a **Share** action for connected Google Drive files and folders. It also supports previews for supported media, PDF, and text. **Settings → Transfers** controls whether previews pause during transfers and how much memory thumbnails may use. See the [feature implementation and QA notes](docs/sharing-preview.md) for the supported workflows.
+
 ## Build and contribute
 
 See the [Windows development and build guide](docs/development.md), [developer Google configuration](docs/google-oauth.md), [Google verification packet](docs/google-verification.md), and [translation guide](docs/i18n.md). Pushes run Windows checks. A manually dispatched workflow can package an installer and checksum. Official builds require the approved application credentials.

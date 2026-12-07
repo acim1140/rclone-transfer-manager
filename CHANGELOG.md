@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added Google Drive sharing for files and folders, including recipients, link access, and permission management.
+- Added on-demand thumbnails, bounded text previews, ranged playback and PDF views, and a transfer-priority setting for media.
+- Enabled Transfer First by default. It stops preview streaming when transfers start and keeps cached thumbnails available.
+
 ## 0.3.2
 
 - Added Balanced, High Performance, and Low Memory transfer presets and enabled 8 MiB Google Drive chunks. Existing transfer settings and active jobs are preserved.

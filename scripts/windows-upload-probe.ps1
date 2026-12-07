@@ -10,7 +10,11 @@ param(
     [int] $Chunk = 32,
     [int] $Files = 4,
     [int] $AppPid,
-    [switch] $Directory
+    [int] $ExpectedBandwidth,
+    [switch] $ActivateQaWindow,
+    [switch] $AuditWorker,
+    [switch] $Directory,
+    [switch] $InspectFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,11 +32,23 @@ $peakEngine = 0L
 $peakResident = 0L
 $peakTree = 0L
 $effectiveChunk = $null
+$qaWindowActivated = $null
+$workerOptions = $null
+$workerPriority = $null
+$peerConnections = 0
 
 if ($Mode -eq 'app') {
     if ((Get-Process -Id $AppPid).Name -ne 'alirdrive' -or $RunName -notmatch '^AlirDrive-UploadQA-[a-f0-9]+/' -or
         !(Split-Path -Leaf $StopFile).EndsWith('.probe-stop')) {
         throw 'Only a named upload benchmark is supported.'
+    }
+    if ($ActivateQaWindow) {
+        $shell = New-Object -ComObject WScript.Shell
+        $qaWindowActivated = [bool]$shell.AppActivate($AppPid)
+        for ($attempt = 0; !$qaWindowActivated -and $attempt -lt 3; $attempt++) {
+            Start-Sleep -Milliseconds 150
+            $qaWindowActivated = [bool]$shell.AppActivate($AppPid)
+        }
     }
     $firstCpu = @{}
     $lastCpu = @{}
@@ -51,10 +67,20 @@ if ($Mode -eq 'app') {
         })
         $workerIds = @($workers | ForEach-Object ProcessId)
         foreach ($worker in $workers) {
+            if ($AuditWorker -and $null -eq $script:workerOptions) {
+                if ($worker.CommandLine -notmatch ' (?<flags>--contimeout .*?) -- ') { throw 'Could not isolate benchmark flags.' }
+                $script:workerOptions = (($Matches.flags -replace '"','') -replace '\s+',' ').Trim()
+                $script:workerPriority = [string](Get-Process -Id $worker.ProcessId -ErrorAction Stop).PriorityClass
+                $script:peerConnections = @(Get-NetTCPConnection -OwningProcess $worker.ProcessId -State Established -ErrorAction SilentlyContinue).Count
+            }
             if ($worker.CommandLine -match '--drive-chunk-size "?(\d+)M\b') {
                 $script:effectiveChunk = [int]$Matches[1]
             }
-            if ($worker.CommandLine -match '--bwlimit(?:-file)?(?:\s|=)') {
+            if ($ExpectedBandwidth -gt 0) {
+                if ($worker.CommandLine -notmatch ('--bwlimit\s+"?' + $ExpectedBandwidth + 'k\b')) {
+                    throw 'The local comparison did not use the same explicit bandwidth cap.'
+                }
+            } elseif ($worker.CommandLine -match '--bwlimit(?:-file)?(?:\s|=)') {
                 throw 'The application passed a bandwidth cap during an unlimited benchmark.'
             }
         }
@@ -125,7 +151,11 @@ if ($Mode -eq 'app') {
             throw 'The CLI cannot upload outside the benchmark folder.'
         }
         if ($Mode -eq 'inspect') {
-            $arguments += @('lsjson','--recursive','--files-only','--hash','--hash-type','MD5','--',($Remote + ':' + $Destination))
+            if ($InspectFile) {
+                $arguments += @('lsjson','--stat','--hash','--hash-type','MD5','--',($Remote + ':' + $Destination))
+            } else {
+                $arguments += @('lsjson','--recursive','--files-only','--hash','--hash-type','MD5','--',($Remote + ':' + $Destination))
+            }
         } else {
             $operation = if ($Directory) { 'copy' } else { 'copyto' }
             $arguments += @($operation,'--use-json-log','--log-level','INFO','--stats','1s','--stats-log-level','INFO',
@@ -191,6 +221,10 @@ if ($Mode -eq 'app') {
     peakEngineWorkingSetMiB = $peakResident / 1MB
     peakTreePrivateMiB = $peakTree / 1MB
     observedChunkMiB = $effectiveChunk
+    qaWindowActivated = $qaWindowActivated
+    workerOptions = $workerOptions
+    workerPriority = $workerPriority
+    peerConnections = $peerConnections
     startedAt = $startedAt
     retries = $retries
     samples = if ($Mode -eq 'cli') {

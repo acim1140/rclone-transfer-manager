@@ -56,3 +56,15 @@ src-tauri/icons/ios/
 src-tauri/icons/*.icns
 src-tauri/icons/Square*Logo.png
 src-tauri/icons/StoreLogo.png
+
+# Local development backups
+backup-*/
+*.network-backup
+*.backup
+AlirDrive-V*.ps1
+AlirDrive-*-Source.txt
+
+# Local transfer data
+network-performance.json
+.alirdrive-resume-*/
+folder-lists-*/
