@@ -541,6 +541,17 @@ export function SettingsPanel({ settings, engine, save, notify }: {
   function change<T extends keyof Settings>(key: T, value: Settings[T]) {
     setDraft(previous => ({ ...previous, [key]: value }));
   }
+  async function changeTheme(theme: Settings["theme"]) {
+    setSaving(true);
+    setError("");
+    const previous = settings.theme;
+    const apply = (value: Settings["theme"]) => { document.documentElement.dataset.theme = value === "system" ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : value; };
+    apply(theme);
+    setDraft(old => ({ ...old, theme }));
+    try { await save({ ...settings, theme }); }
+    catch (e) { apply(previous); setDraft(old => ({ ...old, theme: previous })); setError(errorText(e)); }
+    finally { setSaving(false); }
+  }
   async function changeLanguage(language: Settings["language"]) {
     setSaving(true);
     setError("");
@@ -573,7 +584,7 @@ export function SettingsPanel({ settings, engine, save, notify }: {
             <option value="system">{t("settings.systemLanguage")}</option><option value="en">English</option><option value="id">Bahasa Indonesia</option>
           </select>
         </label>
-        <label className="setting-row">{t("settings.theme")} <select value={draft.theme} onChange={e => change("theme", e.target.value as Settings["theme"])}>
+        <label className="setting-row">{t("settings.theme")} <select value={draft.theme} disabled={saving || changed} onChange={e => void changeTheme(e.target.value as Settings["theme"])}>
           <option value="system">{t("settings.themeSystem")}</option><option value="light">{t("settings.themeLight")}</option><option value="dark">{t("settings.themeDark")}</option>
         </select></label>
         <div className="setting-row path-row">
