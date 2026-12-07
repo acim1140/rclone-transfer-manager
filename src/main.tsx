@@ -18,9 +18,9 @@ type Page = "trash" | "drive" | "shared" | "transfers" | "history" | "accounts" 
 const pages = [
   { id: "drive", icon: Cloud },
   { id: "shared", icon: HardDrive },
-  { id: "trash", icon: Trash2 },
   { id: "transfers", icon: Activity },
   { id: "history", icon: History },
+  { id: "trash", icon: Trash2 },
   { id: "accounts", icon: UserRound },
   { id: "settings", icon: SettingsIcon },
 ] as const;
