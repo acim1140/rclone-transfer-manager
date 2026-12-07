@@ -422,6 +422,8 @@ pub fn run() {
             files::browse,
             files::new_folder,
             files::delete_items,
+            files::trash_list,
+            files::trash_change,
             files::preview,
             sharing::share_details,
             sharing::share_change,

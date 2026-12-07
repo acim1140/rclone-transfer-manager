@@ -1,30 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-import { Activity, ChevronDown, Cloud, HardDrive, History, Settings as SettingsIcon, UserRound, WifiOff } from "lucide-react";
+import { Activity, ChevronDown, Cloud, HardDrive, History, Settings as SettingsIcon, UserRound, WifiOff, Trash2 } from "lucide-react";
 import {
   accountLabel, call, endpointName, errorText, isActive,
   type Account, type Clipboard, type EngineInfo, type Job, type Remote, type Settings,
 } from "./api";
 import { FileBrowser } from "./FileBrowser";
-import { AccountsPanel, Avatar, GlobalTransfers, SettingsPanel, Storage, TransfersPanel, type PanelMode } from "./Panels";
+import { TrashPanel } from "./TrashPanel";
+import { AccountsPanel, Avatar, GlobalTransfers, NetworkMonitor, SettingsPanel, Storage, TransfersPanel, type PanelMode } from "./Panels";
 import { I18nProvider, useI18n, type Language } from "./i18n";
 import { Empty, ErrorBanner, Skeleton, Toast } from "./ui";
 import appLogo from "../assets/alirdrive.svg";
 import "./style.css";
 
-type Page = "drive" | "shared" | "transfers" | "history" | "accounts" | "settings";
+type Page = "trash" | "drive" | "shared" | "transfers" | "history" | "accounts" | "settings";
 const pages = [
   { id: "drive", icon: Cloud },
   { id: "shared", icon: HardDrive },
   { id: "transfers", icon: Activity },
   { id: "history", icon: History },
+  { id: "trash", icon: Trash2 },
   { id: "accounts", icon: UserRound },
   { id: "settings", icon: SettingsIcon },
 ] as const;
 
 function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
-  const { t, error: translateError, locale, number } = useI18n();
+  const { t, error: translateError, locale, number, indonesian } = useI18n();
   const [page, setPage] = useState<Page>("drive");
   const [browserPage, setBrowserPage] = useState<"drive" | "shared">("drive");
   const [settings, setSettings] = useState<Settings>();
@@ -221,10 +223,10 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
     }
   }
 
-  const view = page === "shared" && active?.type !== "drive" ? "drive" : page;
+  const view = (page === "shared" || page === "trash") && active?.type !== "drive" ? "drive" : page;
   const showBrowser = view === "drive" || view === "shared";
   const browser = active?.type === "drive" ? browserPage : "drive";
-  const title = t(view === "drive" && active && active.type !== "drive" ? "nav.remoteFiles" : `nav.${view}`);
+  const title = view === "trash" ? (indonesian ? "Sampah" : "Trash") : t(view === "drive" && active && active.type !== "drive" ? "nav.remoteFiles" : `nav.${view}`);
   const queueLength = jobs.filter(isActive).length;
 
   return <div className="app">
@@ -233,12 +235,12 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
         <strong>AlirDrive</strong>
       </div>
       <nav className="side-nav" aria-label={t("nav.main")}>
-        {pages.filter(entry => entry.id !== "shared" || active?.type === "drive").map(({ id, icon: Icon }) =>
+        {pages.filter(entry => (entry.id !== "shared" && entry.id !== "trash") || active?.type === "drive").map(({ id, icon: Icon }) =>
           <button key={id} className={id === view ? "current" : ""} onClick={() => {
             setPage(id);
             if (id === "drive" || id === "shared") setBrowserPage(id);
           }} aria-current={id === view ? "page" : undefined}>
-            <Icon size={18} /><span>{t(id === "drive" && active && active.type !== "drive" ? "nav.remoteFiles" : `nav.${id}`)}</span>
+            <Icon size={18} /><span>{id === "trash" ? (indonesian ? "Sampah" : "Trash") : t(id === "drive" && active && active.type !== "drive" ? "nav.remoteFiles" : `nav.${id}`)}</span>
             {id === "transfers" && queueLength > 0 && <span className="queue-count">{number.format(queueLength)}</span>}
           </button>)}
       </nav>
@@ -277,6 +279,7 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
     </aside>
     <main>
       <header className="page-header"><h1>{title}</h1>
+        {view === "transfers" && settings && <NetworkMonitor />}
       </header>
       {workspaceError && view !== "drive" && <div className="workspace-error"><ErrorBanner message={workspaceError} onClose={() => setWorkspaceError("")} /></div>}
       {active && settings && <div className="workspace-browser" hidden={!showBrowser}>
@@ -291,6 +294,7 @@ function App({ setLanguage }: { setLanguage: (language: Language) => void }) {
               {t(workspaceError ? "action.openSettings" : "account.manage")}
             </button>
           </Empty>
+        : view === "trash" && active ? <TrashPanel key={active.name} remote={active.name} locked={queueLength > 0} onChanged={() => setFileRevision(n => n + 1)} />
         : view === "transfers" || view === "history" ? <TransfersPanel jobs={jobs} history={view === "history"}
           remotes={remotes} accounts={accounts} notify={notify} onDelete={async ids => {
             const removed = new Set(await call<number[]>("delete_transfer_history", { ids }));

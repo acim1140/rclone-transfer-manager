@@ -384,3 +384,17 @@ pre { padding: 10px; border-radius: 5px; background: var(--soft); color: var(--t
 .network-monitor > summary::after { content:"+"; margin-left:auto; }
 .network-monitor[open] > summary::after { content:"-"; }
 .network-monitor[open] > div { margin-top:6px; }
+
+/* Compact header network monitor: presentation only. */
+.page-header { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.compact-network { position:relative; margin:0; padding:6px 10px; max-width:100%; border-radius:8px; }
+.compact-network > summary { gap:7px; font-size:12px; }
+.compact-network > summary::-webkit-details-marker { display:none; }
+.network-rates { font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.compact-network > div, .compact-network > small { position:absolute; right:0; top:100%; z-index:30; min-width:220px; max-width:min(400px,80vw); padding:12px; background:var(--surface, Canvas); color:var(--text, CanvasText); border:1px solid currentColor; border-radius:8px; box-shadow:0 8px 24px #0002; }
+.compact-network > small { position:static; min-width:0; box-shadow:none; }
+.compact-file-icon { width:24px; height:24px; flex-basis:24px; }
+
+.compact-network > div, .compact-network > small { background:var(--bg); color:var(--text); border-color:var(--line); }
+.trash-entry { display:flex; align-items:center; gap:12px; padding:10px; border-bottom:1px solid var(--line); }
+.trash-entry strong { flex:1; min-width:0; overflow-wrap:anywhere; }

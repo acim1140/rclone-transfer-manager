@@ -1175,10 +1175,22 @@ fn execute(
 ) -> Result<String> {
     let engine = &model.engine;
     let request = &job.request;
+    let started = std::time::Instant::now();
+    let download = request.source.remote().is_some() && matches!(&request.destination, Endpoint::Local { .. });
+    let stage = |message: &str| {
+        if download {
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                log(&mut r.job, format!("Download preparation: {message} ({} ms elapsed)", started.elapsed().as_millis()));
+                publish(app, &r.job);
+            }
+        }
+    };
     if cancelled(model, job.id) {
         return Err("Transfer cancelled.".into());
     }
     let (executable, _) = engine.resolve(settings)?;
+    stage("engine resolved");
     if let Endpoint::Local { path } = &request.source {
         let meta = Path::new(path)
             .metadata()
@@ -1188,6 +1200,7 @@ fn execute(
         }
     }
     let source_target = request.source.target()?;
+    let mut source_size = None;
     if request.source.remote().is_some() {
         let source_item = engine
             .stat(settings, &executable, &source_target)?
@@ -1195,7 +1208,9 @@ fn execute(
         if source_item.is_dir != request.directory {
             return Err("The source changed type. Refresh the folder and select it again.".into());
         }
+        source_size = Some(source_item.size);
     }
+    stage("source validated");
     if cancelled(model, job.id) {
         return Err("Transfer cancelled.".into());
     }
@@ -1239,7 +1254,13 @@ fn execute(
         }
     }
     if let Some(output) = parallel_folder(model, app, settings, job, &executable, &destination, &source_target, existing)? { return Ok(output); }
-    if let Some(output) = parallel_download(model, app, settings, job, &executable, &destination, &source_target)? { return Ok(output); }
+    stage("destination validated");
+    // Reuse the source stat to bypass expensive parallel probes for small files.
+    if !download || request.directory || source_size.is_none_or(|size| size <= 0 || size >= 128 * 1024 * 1024) {
+        if let Some(output) = parallel_download(model, app, settings, job, &executable, &destination, &source_target)? { return Ok(output); }
+    } else {
+        stage("fast path: below parallel threshold");
+    }
     if request.directory { let mut q=model.queue.queue.lock(); if let Some(r)=q.records.iter_mut().find(|r|r.job.id==job.id){log(&mut r.job,"Folder: standard Rclone fallback".into());publish(app,&r.job);} }
     let target = destination.target()?;
     let output_name = destination.name().to_owned();
@@ -1301,6 +1322,7 @@ fn execute(
         }
     }
     command.args(["--", &source_target, &target]);
+    stage("starting Rclone transfer");
     let (child, stdout, stderr) = {
         let mut queue = model.queue.queue.lock();
         if queue.cancelling.contains(&job.id) || queue.pausing.contains(&job.id) {
@@ -1318,6 +1340,8 @@ fn execute(
         }
         output
     };
+    stage("Rclone started");
+    let mut first_bytes = false;
     let drain = thread::spawn(move || io::copy(&mut BufReader::new(stdout), &mut io::sink()));
     for line in BufReader::new(stderr)
         .lines()
@@ -1331,6 +1355,10 @@ fn execute(
             continue;
         };
         if let Some(mut stats) = entry.stats {
+            if download && !first_bytes && stats.bytes > 0 {
+                first_bytes = true;
+                log(&mut record.job, format!("Download: first reported bytes ({} ms elapsed)", started.elapsed().as_millis()));
+            }
             if let Some(files) = &mut stats.transferring {
                 for file in files.iter_mut() {
                     file.name = engine::sanitize(&file.name);
