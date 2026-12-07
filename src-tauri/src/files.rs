@@ -109,6 +109,8 @@ pub fn unique_drive_item(engine: &Engine, settings: &Settings, location: &Locati
 pub struct DeleteItem {
     location: Location,
     directory: bool,
+    #[serde(default)]
+    id: String,
 }
 
 #[tauri::command]
@@ -127,6 +129,23 @@ pub async fn delete_items(
             return Err("Select between 1 and 1000 items.".into());
         }
         let settings = app.settings.lock().clone();
+        if !permanent && items.iter().all(|item| !item.id.is_empty()) {
+            for item in &items {
+                let remote = location_remote(&app.engine, &settings, &item.location, false)?;
+                if remote.kind != "drive" || app.queue.remote_busy(&item.location.remote) {
+                    return Err("Finish transfers on this account before deleting items.".into());
+                }
+                crate::drive_api::valid_id(&item.id)?;
+            }
+            return tauri::async_runtime::block_on(async {
+                for (index, item) in items.iter().enumerate() {
+                    let drive = crate::drive_api::DriveItem { remote: item.location.remote.clone(), id: item.id.clone() };
+                    crate::drive_api::request(&app, &drive, reqwest::Method::PATCH, drive.url(&[]), &[], Some(&serde_json::json!({"trashed": true}))).await.map_err(|e| format!("Removed {index} selected items before Google Drive reported: {e}"))?;
+                    app.media.invalidate_item(&drive.id);
+                }
+                Ok(())
+            });
+        }
         let (executable, _) = app.engine.resolve(&settings)?;
         let mut targets = Vec::with_capacity(items.len());
         for item in items {
@@ -271,4 +290,50 @@ pub async fn inspect_local(paths: Vec<String>) -> Result<Vec<LocalItem>> {
             .collect()
     })
     .await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    id: String,
+    name: String,
+    mime_type: String,
+    size: Option<String>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashPage {
+    #[serde(default)]
+    files: Vec<TrashEntry>,
+    next_page_token: Option<String>,
+}
+#[tauri::command]
+pub async fn trash_list(state: State<'_, Arc<AppState>>, remote: String, page_token: Option<String>) -> Result<TrashPage> {
+    let item = crate::drive_api::DriveItem { remote, id: "root".into() };
+    let url = reqwest::Url::parse("https://www.googleapis.com/drive/v3/files").unwrap();
+    let mut query = vec![("q", "trashed = true and 'me' in owners"), ("fields", "nextPageToken,files(id,name,mimeType,size)"), ("pageSize", "100"), ("corpora", "user")];
+    if let Some(token) = page_token.as_deref() { query.push(("pageToken", token)); }
+    crate::drive_api::decode(crate::drive_api::request(state.inner(), &item, reqwest::Method::GET, url, &query, None).await?).await
+}
+#[tauri::command]
+pub async fn trash_change(state: State<'_, Arc<AppState>>, remote: String, ids: Vec<String>, permanent: bool, confirmed: bool) -> Result<()> {
+    if ids.is_empty() || ids.len() > 100 || (permanent && !confirmed) { return Err("Confirm the selected Trash items first.".into()); }
+    let app = state.inner().clone();
+    blocking(move || {
+        let _configuration = app.config_change.try_lock().ok_or("Another remote change is running.")?;
+        if app.queue.remote_busy(&remote) { return Err("Finish transfers on this account first.".into()); }
+        tauri::async_runtime::block_on(async {
+            for id in ids {
+                let item = crate::drive_api::DriveItem { remote: remote.clone(), id };
+                item.validate()?;
+                let info: serde_json::Value = crate::drive_api::decode(crate::drive_api::request(&app, &item, reqwest::Method::GET, item.url(&[]), &[("fields", "trashed,ownedByMe,capabilities(canDelete,canUntrash)")], None).await?).await?;
+                let capability = if permanent { "canDelete" } else { "canUntrash" };
+                if info["trashed"] != true || info["ownedByMe"] != true || info["capabilities"][capability] != true { return Err("This item is not an eligible owned Trash item.".into()); }
+                let body = serde_json::json!({"trashed": false});
+                crate::drive_api::request(&app, &item, if permanent { reqwest::Method::DELETE } else { reqwest::Method::PATCH }, item.url(&[]), &[], if permanent { None } else { Some(&body) }).await?;
+                app.media.invalidate_item(&item.id);
+            }
+            Ok(())
+        })
+    }).await
 }
