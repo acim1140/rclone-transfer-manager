@@ -1256,7 +1256,7 @@ fn execute(
     if let Some(output) = parallel_folder(model, app, settings, job, &executable, &destination, &source_target, existing)? { return Ok(output); }
     stage("destination validated");
     // Reuse the source stat to bypass expensive parallel probes for small files.
-    if !download || request.directory || source_size.map_or(true, |size| size <= 0 || size >= 128 * 1024 * 1024) {
+    if !download || request.directory || source_size.is_none_or(|size| size <= 0 || size >= 128 * 1024 * 1024) {
         if let Some(output) = parallel_download(model, app, settings, job, &executable, &destination, &source_target)? { return Ok(output); }
     } else {
         stage("fast path: below parallel threshold");
