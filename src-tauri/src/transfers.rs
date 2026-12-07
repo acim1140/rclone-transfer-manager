@@ -952,6 +952,7 @@ pub(crate) fn clean_stale_worker_lists(data_dir: &Path) -> usize {
 pub(crate) fn clean_stale_worker_lists(_data_dir: &Path) -> usize { 0 }
 
 // V3C.2: conservative folder copies, with disjoint file lists per adapter.
+#[allow(clippy::too_many_arguments)]
 fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: &Job,
     executable: &Path, destination: &Endpoint, source_target: &str, existing: Option<bool>) -> Result<Option<String>> {
     let req = &job.request;
@@ -1046,7 +1047,7 @@ fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: 
         let mut dirs = upload_dirs;
         dirs.sort_by_key(|p| p.matches('/').count());
         // Avoid concurrent creation of the same Drive folder by separate processes.
-        for relative in std::iter::once(String::new()).chain(dirs.into_iter()) {
+        for relative in std::iter::once(String::new()).chain(dirs) {
             if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
             let folder = if relative.is_empty() { loc.clone() } else { loc.with_path(files::join(&loc.path,&relative)) };
             let folder_target = folder.target(false)?;

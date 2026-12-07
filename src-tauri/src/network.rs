@@ -74,7 +74,7 @@ pub fn discover_adapters() -> Result<Vec<NetworkAdapter>, String> {
     let mut size = 15_360u32;
 
     for _ in 0..4 {
-        let mut buffer = vec![0u64; (size as usize + 7) / 8];
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
 
         let first = buffer.as_mut_ptr()
             as *mut IP_ADAPTER_ADDRESSES_LH;
