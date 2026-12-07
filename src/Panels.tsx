@@ -1,11 +1,12 @@
 import { memo, useEffect, useState, type FormEvent } from "react";
-import { Activity, ArrowRight, ChevronDown, ChevronUp, Clock3, Cloud, ExternalLink, FolderOpen, HardDrive, History, Info, Plus, Pause, Play, RefreshCw, Trash2, UserRound, X } from "lucide-react";
+import { Activity, ChevronDown, ChevronUp, Clock3, Cloud, ExternalLink, FolderOpen, HardDrive, History, Info, Plus, Pause, Play, RefreshCw, Trash2, UserRound, X } from "lucide-react";
 import {
   accountLabel, call, endpointName, errorText, isActive, pick,
   type Account, type Endpoint, type EngineInfo, type Job, type Picker, type Remote, type Settings,
 } from "./api";
 import { useI18n } from "./i18n";
 import { Empty, ErrorBanner, IconButton, Modal, ProgressBar, Spinner } from "./ui";
+import { FileKindIcon } from "./FileKindIcon";
 
 type Profiles = { remotes: Remote[]; accounts: Record<string, Account> };
 type Notify = (message: string, error?: boolean) => void;
@@ -37,6 +38,11 @@ export function Storage({ account, loading = false }: { account?: Account; loadi
       <div><dt>{t("storage.total")}</dt><dd>{account.unlimited ? t("storage.unlimited") : bytes(q.total)}</dd></div>
       <div><dt>{t("storage.free")}</dt><dd>{account.unlimited ? t("storage.unlimited") : bytes(q.free == null ? null : Math.max(0, q.free))}</dd></div></dl>
   </div>;
+}
+
+function displayOrder(jobs: Job[]) {
+  const rank = (job: Job) => job.status === "running" ? 0 : job.status === "preparing" ? 1 : job.status === "queued" ? 2 : job.status === "paused" ? 3 : job.status === "completed" ? 5 : 4;
+  return [...jobs].sort((a, b) => rank(a) - rank(b));
 }
 
 function isUpload(job: Job) {
@@ -127,7 +133,7 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
   const route = t("transfer.route", { operation: t(verb), source: label(job.request.source), destination: label(job.request.destination) });
   return <article className="transfer-row">
     <div className="transfer-title">
-      {!compact && <div className="transfer-icon"><ArrowRight size={20} /></div>}
+      <div className={"transfer-icon" + (compact ? " compact-file-icon" : "")}><FileKindIcon name={name} directory={job.request.directory} size={compact ? 16 : 21} /></div>
       <div className="transfer-name"><strong title={name}>{name}</strong><small title={route}>{route}</small></div>
       <span className={"job-state " + status}>{status === "paused" ? (indonesian ? "Dijeda" : "Paused") : t(finishing ? "transfer.finishing" : `transfer.${status}`)}</span>
       {isActive(job) && status !== "paused" && job.request.action === "copy" && job.request.conflict === "skip" && !finishing && <IconButton label={indonesian ? "Jeda" : "Pause"} disabled={pending} onClick={() => void action("pause_transfer")}><Pause size={15}/></IconButton>}
@@ -164,7 +170,7 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
   </article>;
 });
 
-function NetworkMonitor() {
+export function NetworkMonitor() {
   const { indonesian } = useI18n();
   type Adapter = import("./api").NetworkAdapter;
   type Sample = { adapter: Adapter; down: number | null; up: number | null };
@@ -200,8 +206,9 @@ function NetworkMonitor() {
   }, []);
   const fmt = (v: number | null) => v == null ? "—" : `${v.toFixed(2)} Mbps`;
   const visible = rows.filter(r => r.adapter.eligible);
-  return <details className="network-monitor" open>
-    <summary className="network-monitor-heading"><Activity size={16} /><strong>{indonesian ? "Jaringan" : "Network"}</strong><small>{visible.length} {indonesian ? "terhubung" : "connected"} · {indonesian ? "Trafik sistem" : "System traffic"}</small></summary>
+  const total = (key: "down" | "up") => visible.some(r => r[key] != null) ? visible.reduce((sum, r) => sum + (r[key] ?? 0), 0) : null;
+  return <details className="network-monitor compact-network">
+    <summary className="network-monitor-heading"><Activity size={16} /><strong>{indonesian ? "Jaringan" : "Network"}</strong><small title={indonesian ? "Trafik sistem" : "System traffic"}>{visible.length} {indonesian ? "terhubung" : "connected"}</small><span className="network-rates">↓ {fmt(total("down"))} · ↑ {fmt(total("up"))}</span></summary>
     {error && <small>{indonesian ? "Statistik tidak tersedia" : "Statistics unavailable"}</small>}
     <div style={{display:"flex", flexWrap:"wrap", gap:"6px 18px"}}>
       {visible.map(({adapter:a,down,up}) => <span key={a.id} title={a.ipv4.join(", ")} style={{fontSize:12, whiteSpace:"nowrap"}}><strong>{a.name}</strong> · ↓ {fmt(down)} · ↑ {fmt(up)}</span>)}
@@ -222,7 +229,7 @@ export function TransfersPanel({ jobs, history, remotes, accounts, notify, onDel
   const filtered = history ? items.filter(job => (filter === "all" || job.status === filter) && endpointName(job.request.source).toLowerCase().includes(query.toLowerCase())) : items;
   const last = Math.max(0, Math.ceil(filtered.length / 25) - 1);
   const current = Math.min(page, last);
-  const visible = history ? filtered.slice(current * 25, current * 25 + 25) : filtered;
+  const visible = history ? filtered.slice(current * 25, current * 25 + 25) : displayOrder(filtered);
   const chosen = selected.filter(id => items.some(job => job.id === id));
   async function remove() {
     if (!pending || busy || locked) return;
@@ -232,7 +239,6 @@ export function TransfersPanel({ jobs, history, remotes, accounts, notify, onDel
     finally { setBusy(false); }
   }
   return <div className="page-scroll">
-    {!history && <NetworkMonitor />}
     {!history && <TransferSummary jobs={jobs} />}
     {!history && <div className="page-actions" style={{gap:8,flexWrap:"wrap"}}>
       <button disabled={busy || !jobs.some(j => isActive(j) && j.status !== "paused" && j.request.action === "copy" && j.request.conflict === "skip" && !finishingTransfer(j))} onClick={async () => {setBusy(true); try {for (const j of jobs.filter(j => isActive(j) && j.status !== "paused" && j.request.action === "copy" && j.request.conflict === "skip" && !finishingTransfer(j))) {try {await call("pause_transfer",{id:j.id});} catch(e){notify(errorText(e),true);}}} finally {setBusy(false);}}}>{indonesian ? "Jeda semua" : "Pause all"}</button>
@@ -286,7 +292,7 @@ export function GlobalTransfers({ jobs, mode, setMode, clearCompleted, viewAll, 
     {mode === "open" && <>
       <TransferSummary jobs={jobs} />
       <div className="global-transfer-list">
-        {jobs.map(job => <TransferRow key={job.id} compact job={job} remotes={remotes} accounts={accounts} notify={notify} />)}
+        {displayOrder(jobs).map(job => <TransferRow key={job.id} compact job={job} remotes={remotes} accounts={accounts} notify={notify} />)}
       </div>
       <footer><button className="text-button" onClick={viewAll}>{t("transfer.viewAll")}</button>
         {jobs.some(job => !isActive(job)) && <button className="text-button" onClick={() => clearCompleted("all")}>{indonesian ? "Bersihkan daftar" : "Clear list"}</button>}
