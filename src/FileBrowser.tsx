@@ -356,7 +356,7 @@ export const FileBrowser = memo(function FileBrowser({ account, remotes, account
           }]);
         }
       } else if (dialog.kind === "delete") {
-        const items = dialog.items.map(item => ({ location: locationFor(item), directory: item.IsDir }));
+        const items = dialog.items.map(item => ({ location: locationFor(item), directory: item.IsDir, id: item.ID }));
         await call("delete_items", { items, permanent: account.type !== "drive" });
         notify(account.type === "drive" ? t("file.trashed") : t("file.deleted"));
         setSelected(new Set());
