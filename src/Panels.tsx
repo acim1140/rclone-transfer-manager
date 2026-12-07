@@ -1,5 +1,5 @@
 import { memo, useEffect, useState, type FormEvent } from "react";
-import { Activity, ArrowRight, ChevronDown, ChevronUp, Clock3, Cloud, ExternalLink, FolderOpen, HardDrive, History, Info, Plus, RefreshCw, Trash2, UserRound, X } from "lucide-react";
+import { Activity, ArrowRight, ChevronDown, ChevronUp, Clock3, Cloud, ExternalLink, FolderOpen, HardDrive, History, Info, Plus, Pause, Play, RefreshCw, Trash2, UserRound, X } from "lucide-react";
 import {
   accountLabel, call, endpointName, errorText, isActive, pick,
   type Account, type Endpoint, type EngineInfo, type Job, type Picker, type Remote, type Settings,
@@ -48,26 +48,56 @@ function finishingTransfer(job: Job) {
   return isUpload(job) && job.status === "running" && totalBytes > 0 && bytes >= totalBytes;
 }
 
-function TransferSummary({ jobs }: { jobs: Job[] }) {
-  const { t, percent, bytes } = useI18n();
+function TransferSummary({ jobs, ring = false }: { jobs: Job[]; ring?: boolean }) {
+  const { t, percent, bytes, duration, indonesian } = useI18n();
   const active = jobs.filter(isActive);
-  const queued = active.filter(job => job.status === "queued").length;
-  const known = jobs.every(job => job.progress.totalBytes > 0 && !finishingTransfer(job));
-  const fraction = known && jobs.length ? jobs.reduce((sum, job) => sum + job.progress.bytes, 0) /
-    jobs.reduce((sum, job) => sum + job.progress.totalBytes, 0) : null;
-  const speed = active.reduce((sum, job) => sum + (finishingTransfer(job) ? 0 : job.progress.speed), 0);
   if (!active.length) return null;
+  // Recover the continuous busy session, including jobs that finished while
+  // another job was queued or running. Exclude unrelated older history.
+  let start = Math.min(...active.map(job => job.created));
+  const terminal = jobs.filter(job => !isActive(job) && job.ended != null)
+    .sort((a, b) => (b.ended ?? 0) - (a.ended ?? 0));
+  for (const job of terminal) {
+    if ((job.ended ?? 0) >= start) start = Math.min(start, job.created);
+  }
+  const session = jobs.filter(job => isActive(job) || (job.ended != null && job.ended >= start));
+  const included = session.filter(job => isActive(job) || job.status === "completed");
+  const queued = active.filter(job => job.status === "queued").length;
+  const completed = included.filter(job => job.status === "completed").length;
+  const unknown = included.some(job => !(job.progress.totalBytes > 0) && job.status !== "completed");
+  const finishing = active.some(finishingTransfer);
+  const size = (job: Job) => Math.max(0, job.progress.totalBytes, job.status === "completed" ? job.progress.bytes : 0);
+  const total = included.reduce((sum, job) => sum + size(job), 0);
+  const done = included.reduce((sum, job) => sum + (job.status === "completed" ? size(job) : Math.min(size(job), Math.max(0, job.progress.bytes))), 0);
+  const fraction = !unknown && !finishing && total > 0 ? Math.min(0.999, done / total) : null;
+  const speed = active.reduce((sum, job) => sum + (job.status === "running" && !finishingTransfer(job) ? Math.max(0, job.progress.speed) : 0), 0);
+  const eta = !unknown && !finishing && speed > 0 && total > done ? (total - done) / speed : null;
+  if (ring) {
+    const label = fraction == null ? (indonesian ? "Menghitung atau finalisasi" : "Preparing or finalizing") : percent.format(fraction);
+    return <svg width={32} height={32} viewBox="0 0 36 36" style={{ flexShrink: 0 }} role="progressbar" aria-label={t("transfer.overall")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={fraction == null ? undefined : fraction * 100}>
+      <title>{label}</title>
+      <circle cx={18} cy={18} r={15} fill="none" stroke="currentColor" opacity={0.18} strokeWidth={2.5} />
+      <circle cx={18} cy={18} r={15} fill="none" stroke="#3b82f6" strokeWidth={2.5} pathLength={100} strokeDasharray={`${fraction == null ? 0 : fraction * 100} 100`} strokeLinecap="round" transform="rotate(-90 18 18)" />
+      <text x={18} y={18} dominantBaseline="central" textAnchor="middle" fontSize={10} fontWeight={600} fill="currentColor">{fraction == null ? "…" : `${Math.floor(fraction * 100)}%`}</text>
+    </svg>;
+  }
   return <div className="transfer-overview">
-    <div><strong>{t("transfer.active", { count: active.length })}</strong>
+    <div style={{ flexWrap: "wrap" }}><strong>{t("transfer.active", { count: active.length })}</strong>
       {!!queued && <span>{t("transfer.queueCount", { count: queued })}</span>}
-      {speed > 0 && <span title={t("transfer.speedHint")}>{t("transfer.speed", { amount: bytes(speed) })}</span>}
+      {!!completed && <span>{completed} {indonesian ? "selesai" : "completed"}</span>}
       {fraction != null && <span>{percent.format(fraction)}</span>}</div>
     <ProgressBar label={t("transfer.overall")} value={fraction == null ? null : fraction * 100} />
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 14px", alignItems: "center" }}>
+      <span>{bytes(done)} / {unknown ? (indonesian ? "belum diketahui" : "unknown") : bytes(total)}</span>
+      {speed > 0 && <span title={t("transfer.speedHint")}>{t("transfer.speed", { amount: bytes(speed) })}</span>}
+      {eta != null && <span title={t("transfer.etaHint")}>~ {duration(eta)}</span>}
+      {finishing && <span>{indonesian ? "Finalisasi" : "Finalizing"}</span>}
+    </div>
   </div>;
 }
 
-const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, compact }: Profiles & { job: Job; notify: Notify; compact?: boolean }) {
-  const { t, bytes, duration, dateTime, percent, error } = useI18n();
+const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, compact, historyRow }: Profiles & { job: Job; notify: Notify; compact?: boolean; historyRow?: boolean }) {
+  const { t, bytes, duration, dateTime, percent, error, indonesian } = useI18n();
   const [pending, setPending] = useState(false);
   const { progress: p, status } = job;
   const name = endpointName(job.request.source);
@@ -86,7 +116,7 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
     const email = account?.identity?.email;
     return email && email !== title ? title + " (" + email + ")" : title;
   }
-  async function action(command: "cancel_transfer" | "retry_transfer" | "open_download_location") {
+  async function action(command: "pause_transfer" | "cancel_transfer" | "retry_transfer" | "open_download_location") {
     setPending(true);
     try {
       await call(command, { id: job.id });
@@ -99,13 +129,15 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
     <div className="transfer-title">
       {!compact && <div className="transfer-icon"><ArrowRight size={20} /></div>}
       <div className="transfer-name"><strong title={name}>{name}</strong><small title={route}>{route}</small></div>
-      <span className={"job-state " + status}>{t(finishing ? "transfer.finishing" : `transfer.${status}`)}</span>
+      <span className={"job-state " + status}>{status === "paused" ? (indonesian ? "Dijeda" : "Paused") : t(finishing ? "transfer.finishing" : `transfer.${status}`)}</span>
+      {isActive(job) && status !== "paused" && job.request.action === "copy" && job.request.conflict === "skip" && !finishing && <IconButton label={indonesian ? "Jeda" : "Pause"} disabled={pending} onClick={() => void action("pause_transfer")}><Pause size={15}/></IconButton>}
+      {status === "paused" && <IconButton label={indonesian ? "Lanjutkan" : "Resume"} disabled={pending} onClick={() => void action("retry_transfer")}><Play size={15}/></IconButton>}
       {isActive(job) && <IconButton label={t("transfer.cancel", { name })} disabled={pending}
         onClick={() => void action("cancel_transfer")}><X size={17} /></IconButton>}
       {(status === "failed" || status === "cancelled" || status === "interrupted") && <IconButton
         label={t("action.retry")} disabled={pending} onClick={() => void action("retry_transfer")}><RefreshCw size={15} /></IconButton>}
     </div>
-    {(status === "running" || status === "preparing" || fraction != null) &&
+    {!historyRow && (status === "running" || status === "preparing" || fraction != null) &&
       <ProgressBar label={t("transfer.progress", { name })} value={fraction == null ? null : fraction * 100} />}
     <div className="transfer-meta">
       {fraction != null && <span>{percent.format(fraction)}</span>}
@@ -123,34 +155,119 @@ const TransferRow = memo(function TransferRow({ job, remotes, accounts, notify, 
       {status === "completed" && job.request.destination.kind === "local" &&
         <button className="text-button" onClick={() => void action("open_download_location")} disabled={pending}>{t("transfer.showFolder")}</button>}
     </div>
-    {!compact && p.transferring?.map((file, index) => <div className="file-progress" key={file.name + index}>
+    {!compact && job.request.directory && !!p.transferring?.length && <details className="log-details"><summary>{t("transfer.files", { count: p.transferring.length })}</summary>{p.transferring.map((file, index) => <div className="file-progress" key={file.name + index}>
       <span title={file.name}>{file.name}</span><span>{bytes(file.bytes)} / {bytes(file.size)}</span>
       <ProgressBar label={t("transfer.progress", { name: file.name })}
         value={file.size > 0 && (!isUpload(job) || file.bytes < file.size) ? file.percentage : null} />
-    </div>)}
+    </div>)}</details>}
     {!!job.logs.length && <details className="log-details"><summary>{t("transfer.log")}</summary><pre>{job.logs.map(error).join("\n")}</pre></details>}
   </article>;
 });
 
-export function TransfersPanel({ jobs, history, remotes, accounts, notify }: Profiles & { jobs: Job[]; history: boolean; notify: Notify }) {
-  const { t } = useI18n();
+function NetworkMonitor() {
+  const { indonesian } = useI18n();
+  type Adapter = import("./api").NetworkAdapter;
+  type Sample = { adapter: Adapter; down: number | null; up: number | null };
+  const [rows, setRows] = useState<Sample[]>([]);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let busy = false;
+    let previous = new Map<string, { adapter: Adapter; time: number }>();
+    async function refresh() {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const adapters = await call<Adapter[]>("network_adapters");
+        const time = performance.now();
+        const next = new Map<string, { adapter: Adapter; time: number }>();
+        const samples = adapters.filter(a => [6, 71, 243, 244].includes(a.interfaceType)).map(adapter => {
+          const old = previous.get(adapter.id);
+          next.set(adapter.id, { adapter, time });
+          const rate = (value: number | null, before: number | null | undefined) =>
+            adapter.connected && old?.adapter.connected && value != null && before != null && value >= before && time > old.time
+              ? (value - before) * 8 / ((time - old.time) / 1000) / 1000000 : null;
+          return { adapter, down: rate(adapter.receivedBytes, old?.adapter.receivedBytes), up: rate(adapter.sentBytes, old?.adapter.sentBytes) };
+        });
+        previous = next;
+        if (active) { setRows(samples); setError(false); }
+      } catch { previous.clear(); if (active) { setRows([]); setError(true); } }
+      finally { busy = false; }
+    }
+    void refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+  const fmt = (v: number | null) => v == null ? "—" : `${v.toFixed(2)} Mbps`;
+  const visible = rows.filter(r => r.adapter.eligible);
+  return <details className="network-monitor" open>
+    <summary className="network-monitor-heading"><Activity size={16} /><strong>{indonesian ? "Jaringan" : "Network"}</strong><small>{visible.length} {indonesian ? "terhubung" : "connected"} · {indonesian ? "Trafik sistem" : "System traffic"}</small></summary>
+    {error && <small>{indonesian ? "Statistik tidak tersedia" : "Statistics unavailable"}</small>}
+    <div style={{display:"flex", flexWrap:"wrap", gap:"6px 18px"}}>
+      {visible.map(({adapter:a,down,up}) => <span key={a.id} title={a.ipv4.join(", ")} style={{fontSize:12, whiteSpace:"nowrap"}}><strong>{a.name}</strong> · ↓ {fmt(down)} · ↑ {fmt(up)}</span>)}
+    </div>
+  </details>;
+}
+
+export function TransfersPanel({ jobs, history, remotes, accounts, notify, onDelete }: Profiles & { jobs: Job[]; history: boolean; notify: Notify; onDelete: (ids: number[]) => Promise<void> }) {
+  const { t, indonesian } = useI18n();
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [page, setPage] = useState(0);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [pending, setPending] = useState<number[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const locked = jobs.some(isActive);
   const items = jobs.filter(job => history ? !isActive(job) : isActive(job));
+  const filtered = history ? items.filter(job => (filter === "all" || job.status === filter) && endpointName(job.request.source).toLowerCase().includes(query.toLowerCase())) : items;
+  const last = Math.max(0, Math.ceil(filtered.length / 25) - 1);
+  const current = Math.min(page, last);
+  const visible = history ? filtered.slice(current * 25, current * 25 + 25) : filtered;
+  const chosen = selected.filter(id => items.some(job => job.id === id));
+  async function remove() {
+    if (!pending || busy || locked) return;
+    setBusy(true);
+    try { await onDelete(pending); setSelected([]); setPending(null); }
+    catch (e) { notify(errorText(e), true); }
+    finally { setBusy(false); }
+  }
   return <div className="page-scroll">
-    {!history && <TransferSummary jobs={items} />}
-    {!items.length && <Empty icon={history ? <History size={36} /> : <Activity size={36} />}
-      title={t(history ? "transfer.noHistory" : "transfer.noQueue")}>
-      <p>{t(history ? "transfer.historyHelp" : "transfer.queueHelp")}</p>
-    </Empty>}
-    {items.map(job => <TransferRow key={job.id} job={job} remotes={remotes} accounts={accounts} notify={notify} />)}
+    {!history && <NetworkMonitor />}
+    {!history && <TransferSummary jobs={jobs} />}
+    {!history && <div className="page-actions" style={{gap:8,flexWrap:"wrap"}}>
+      <button disabled={busy || !jobs.some(j => isActive(j) && j.status !== "paused" && j.request.action === "copy" && j.request.conflict === "skip" && !finishingTransfer(j))} onClick={async () => {setBusy(true); try {for (const j of jobs.filter(j => isActive(j) && j.status !== "paused" && j.request.action === "copy" && j.request.conflict === "skip" && !finishingTransfer(j))) {try {await call("pause_transfer",{id:j.id});} catch(e){notify(errorText(e),true);}}} finally {setBusy(false);}}}>{indonesian ? "Jeda semua" : "Pause all"}</button>
+      <button disabled={busy || !jobs.some(j => j.status === "paused")} onClick={async () => {setBusy(true); try {for (const j of jobs.filter(j => j.status === "paused")) {try {await call("retry_transfer",{id:j.id});} catch(e){notify(errorText(e),true);}}} finally {setBusy(false);}}}>{indonesian ? "Lanjutkan semua" : "Resume all"}</button>
+    </div>}
+    {history && <>
+      <div className="page-actions" style={{flexWrap:"wrap",gap:8,alignItems:"center"}}>
+        <input aria-label={indonesian ? "Cari riwayat" : "Search history"} placeholder={indonesian ? "Cari file atau folder" : "Search files or folders"} value={query} onChange={e => {setQuery(e.target.value);setPage(0);setSelected([]);}} />
+        <select aria-label={indonesian ? "Filter status" : "Filter status"} value={filter} onChange={e => {setFilter(e.target.value);setPage(0);setSelected([]);}}>
+          <option value="all">{indonesian ? "Semua" : "All"}</option>
+          {(["completed","failed","cancelled","interrupted"] as const).map(status => <option key={status} value={status}>{t(`transfer.${status}`)}</option>)}
+        </select>
+        <button disabled={locked || !chosen.length} onClick={() => setPending(chosen)}><Trash2 size={15}/>{indonesian ? "Hapus pilihan" : "Delete selected"} ({chosen.length})</button>
+        <button disabled={locked || !items.length} onClick={() => setPending(items.map(job => job.id))}>{indonesian ? "Hapus semua riwayat" : "Clear all history"}</button>
+      </div>
+      {locked && <p className="muted">{indonesian ? "Pembersihan tersedia setelah seluruh transfer selesai." : "History cleanup is available when all transfers finish."}</p>}
+      <div className="page-actions" style={{alignItems:"center",gap:12}}><label style={{display:"flex",alignItems:"center",gap:8}}><input type="checkbox" checked={visible.length > 0 && visible.every(job => chosen.includes(job.id))} onChange={e => setSelected(old => e.target.checked ? [...new Set([...old,...visible.map(job => job.id)])] : old.filter(id => !visible.some(job => job.id === id)))} /> {indonesian ? "Pilih halaman ini" : "Select this page"}</label><span>{filtered.length} {indonesian ? "riwayat" : "records"}</span></div>
+    </>}
+    {!filtered.length && <Empty icon={history ? <History size={36} /> : <Activity size={36} />} title={t(history ? "transfer.noHistory" : "transfer.noQueue")}><p>{t(history ? "transfer.historyHelp" : "transfer.queueHelp")}</p></Empty>}
+    {visible.map(job => <div key={job.id} style={history ? {display:"flex",alignItems:"flex-start",gap:12} : undefined}>
+      {history && <input style={{marginTop:28,flexShrink:0}} type="checkbox" aria-label={endpointName(job.request.source)} checked={chosen.includes(job.id)} onChange={e => setSelected(old => e.target.checked ? [...old,job.id] : old.filter(id => id !== job.id))} />}
+      <div style={{flex:1,minWidth:0}}><TransferRow job={job} remotes={remotes} accounts={accounts} notify={notify} historyRow={history}/></div>
+      {history && <div style={{paddingTop:16}}><IconButton label={indonesian ? "Hapus riwayat" : "Delete history"} disabled={locked} onClick={() => setPending([job.id])}><Trash2 size={16}/></IconButton></div>}
+    </div>)}
+    {history && <div className="page-actions"><button disabled={current === 0} onClick={() => setPage(current-1)}>{indonesian ? "Sebelumnya" : "Previous"}</button><span>{current+1} / {last+1}</span><button disabled={current === last} onClick={() => setPage(current+1)}>{indonesian ? "Berikutnya" : "Next"}</button></div>}
+    {pending && <Modal title={indonesian ? "Hapus riwayat?" : "Delete history?"} busy={busy} onClose={() => setPending(null)}><p>{pending.length} {indonesian ? "catatan akan dihapus. File asli dan checkpoint tidak dihapus, tetapi opsi retry dari catatan ini hilang." : "records will be removed. Original files and checkpoints remain, but retry from these records is lost."}</p><div className="dialog-actions"><button disabled={busy} onClick={() => setPending(null)}>{t("action.cancel")}</button><button className="danger" disabled={busy || locked} onClick={() => void remove()}>{indonesian ? "Hapus" : "Delete"}</button></div></Modal>}
   </div>;
 }
 
 export type PanelMode = "open" | "minimized" | "closed";
 
 export function GlobalTransfers({ jobs, mode, setMode, clearCompleted, viewAll, remotes, accounts, notify }: Profiles & {
-  jobs: Job[]; mode: PanelMode; setMode: (mode: PanelMode) => void; clearCompleted: () => void; viewAll: () => void; notify: Notify;
+  jobs: Job[]; mode: PanelMode; setMode: (mode: PanelMode) => void; clearCompleted: (status: "completed" | "failed" | "cancelled" | "interrupted" | "all") => void; viewAll: () => void; notify: Notify;
 }) {
-  const { t } = useI18n();
+  const { t, indonesian } = useI18n();
   if (!jobs.length) return null;
   const active = jobs.filter(isActive);
   if (mode === "closed") return <button className="transfer-launcher" onClick={() => setMode("open")} aria-label={t("transfer.openPanel")}>
@@ -159,7 +276,9 @@ export function GlobalTransfers({ jobs, mode, setMode, clearCompleted, viewAll, 
   return <section className="global-transfers" aria-label={t("nav.transfers")}>
     <header>
       <div><Activity size={17} /><strong>{t("nav.transfers")}</strong>
-        {!!active.length && <small>{t("transfer.active", { count: active.length })}</small>}</div>
+        {!!active.length && <small>{t("transfer.active", { count: active.length })}</small>}
+        {mode === "minimized" && <TransferSummary jobs={jobs} ring />}
+      </div>
       <IconButton label={t(mode === "open" ? "transfer.minimizePanel" : "transfer.expandPanel")} aria-expanded={mode === "open"}
         onClick={() => setMode(mode === "open" ? "minimized" : "open")}>{mode === "open" ? <ChevronDown size={17} /> : <ChevronUp size={17} />}</IconButton>
       <IconButton label={t("transfer.closePanel")} onClick={() => setMode("closed")}><X size={16} /></IconButton>
@@ -170,7 +289,7 @@ export function GlobalTransfers({ jobs, mode, setMode, clearCompleted, viewAll, 
         {jobs.map(job => <TransferRow key={job.id} compact job={job} remotes={remotes} accounts={accounts} notify={notify} />)}
       </div>
       <footer><button className="text-button" onClick={viewAll}>{t("transfer.viewAll")}</button>
-        {jobs.some(job => job.status === "completed") && <button className="text-button" onClick={clearCompleted}>{t("transfer.clearCompleted")}</button>}
+        {jobs.some(job => !isActive(job)) && <button className="text-button" onClick={() => clearCompleted("all")}>{indonesian ? "Bersihkan daftar" : "Clear list"}</button>}
       </footer>
     </>}
   </section>;
@@ -354,6 +473,60 @@ export function SettingsPanel({ settings, engine, save, notify }: {
 }) {
   const { t, number, indonesian } = useI18n();
   const [draft, setDraft] = useState(settings);
+  const [manualNetwork, setManualNetwork] = useState(
+    Boolean(settings.networkBind) && settings.networkBind !== "auto"
+  );
+  const [automaticNetwork, setAutomaticNetwork] = useState(
+    settings.networkBind === "auto"
+  );
+  const [networkAdapters, setNetworkAdapters] = useState<
+    import("./api").NetworkAdapter[]
+  >([]);
+  const [networkError, setNetworkError] = useState("");
+
+  useEffect(() => {
+    setManualNetwork(
+      Boolean(settings.networkBind) && settings.networkBind !== "auto"
+    );
+    setAutomaticNetwork(settings.networkBind === "auto");
+  }, [settings.networkBind]);
+
+  useEffect(() => {
+    if (!automaticNetwork) return;
+
+    let active = true;
+    let busy = false;
+
+    async function refreshAdapters() {
+      if (busy) return;
+      busy = true;
+      try {
+        const adapters = await call<
+          import("./api").NetworkAdapter[]
+        >("network_adapters");
+
+        if (active) {
+          setNetworkAdapters(adapters);
+          setNetworkError("");
+        }
+      } catch (error) {
+        if (active) {
+          setNetworkAdapters([]);
+          setNetworkError(String(error));
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    void refreshAdapters();
+    const timer = window.setInterval(refreshAdapters, 5000);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [automaticNetwork]);
   const [logs, setLogs] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -428,6 +601,104 @@ export function SettingsPanel({ settings, engine, save, notify }: {
             {[8, 16, 32, 64, 128, 256].map(size => <option key={size} value={size}>{number.format(size)} MiB</option>)}
           </select></label>
         <p id="drive-chunk-help" className="muted">{t("settings.chunkMemory")}</p>
+        <label className="setting-row">{t("settings.prioritizeTransfers")}
+          <input type="checkbox" checked={draft.prioritizeTransfers}
+            onChange={event => change("prioritizeTransfers", event.target.checked)} />
+        </label>
+        <label className="setting-row">{t("settings.previewThumbnails")}
+          <input type="checkbox" checked={draft.previewThumbnails}
+            onChange={event => change("previewThumbnails", event.target.checked)} />
+        </label>
+        <label className="setting-row">{t("settings.previewCache")}
+          <input type="number" required min={0} max={64} value={Number.isNaN(draft.previewCacheMib) ? "" : draft.previewCacheMib}
+            onChange={event => change("previewCacheMib", event.target.valueAsNumber)} />
+        </label>
+      </section>
+      <section><h2>{t("settings.network")}</h2>
+        <label className="setting-row">
+          {t("settings.networkMode")}
+          <select
+            value={automaticNetwork ? "auto" : manualNetwork ? "manual" : "system"}
+            onChange={e => {
+              const mode = e.target.value;
+              setManualNetwork(mode === "manual");
+              setAutomaticNetwork(mode === "auto");
+
+              if (mode === "auto") {
+                change("networkBind", "auto");
+              } else if (mode === "system" || draft.networkBind === "auto") {
+                change("networkBind", "");
+              }
+            }}
+          >
+            <option value="system">
+              {t("settings.networkSystem")}
+            </option>
+            <option value="manual">
+              {t("settings.networkManual")}
+            </option>
+            <option value="auto">
+              Automatic Multi-Network
+            </option>
+          </select>
+        </label>
+        {manualNetwork && (
+          <label className="setting-row">
+            {t("settings.networkAddress")}
+            <input
+              type="text"
+              required
+              maxLength={128}
+              placeholder="192.168.1.10, 192.168.2.10"
+              value={draft.networkBind}
+              onChange={e => change("networkBind", e.target.value)}
+            />
+          </label>
+        )}
+        {automaticNetwork && (
+          <div>
+            {networkError && (
+              <p role="alert">{networkError}</p>
+            )}
+
+            <p className="muted">
+              {indonesian
+                ? "Adapter tersedia"
+                : "Available adapters"}
+              {" : "}
+              {networkAdapters.filter(a => a.eligible).length}
+            </p>
+
+            {networkAdapters.filter(a => a.eligible).map(adapter => (
+              <div className="setting-row" key={adapter.id}>
+                <div>
+                  <strong>{adapter.name}</strong>
+                  <div className="muted">
+                    {adapter.description}
+                  </div>
+                  <div className="muted">
+                    {adapter.ipv4.join(", ")}
+                  </div>
+                </div>
+                <span>
+                  {indonesian ? "Tersedia" : "Available"}
+                </span>
+              </div>
+            ))}
+
+            <p className="muted">
+              {indonesian
+                ? "IP dideteksi otomatis. Job baru dibagi ke adapter yang tersedia."
+                : "IP addresses are detected automatically. New jobs are distributed across available adapters."}
+            </p>
+          </div>
+        )}
+
+        {!automaticNetwork && (
+          <p className="muted">
+            {t("settings.networkHelp")}
+          </p>
+        )}
       </section>
       <section><h2>{t("settings.advanced")}</h2>
         {([

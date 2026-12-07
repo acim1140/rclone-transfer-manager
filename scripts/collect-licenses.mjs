@@ -50,6 +50,7 @@ const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
 for (const [directory, pkg] of Object.entries(lock.packages)) {
   if (!directory || pkg.dev) continue;
   const path = join(root, directory);
+  if (pkg.optional && !existsSync(join(path, "package.json"))) continue;
   const manifest = JSON.parse(readFileSync(join(path, "package.json"), "utf8"));
   collect(manifest.name, pkg.version, manifest.license, path);
 }

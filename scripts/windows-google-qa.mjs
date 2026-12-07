@@ -5,10 +5,13 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { benchmarkUploads } from "./windows-google-upload-benchmark.mjs";
+import { driveFeatureQa, drivePriorityQa } from "./windows-drive-feature-qa.mjs";
 
 const profile = resolve(process.argv[2] || ".");
 const mode = process.argv[3] || "--verify";
 const port = Number(process.env.RTM_GOOGLE_QA_PORT ?? 9247);
+const packagedFeatureQa = ["--drive-feature", "--drive-priority", "--transfer", "--verify"].includes(mode) && profile.toLowerCase() ===
+  resolve(process.env.LOCALAPPDATA ?? ".", "io.github.acim1140.rclonetransfermanager.featureqa").toLowerCase();
 const knownLoginErrors = new Set([
   "Could not open your default browser.", "Browser default tidak dapat dibuka.",
   "Google sign-in was cancelled.", "Proses masuk Google dibatalkan.",
@@ -22,8 +25,10 @@ const knownLoginErrors = new Set([
   "Could not verify the saved Google Drive connection.",
   "This Google account is already connected. Use Reconnect if needed.",
 ]);
-assert.equal(dirname(profile).toLowerCase(), resolve(tmpdir()).toLowerCase(), "Use an isolated temporary Windows profile.");
-assert.match(basename(profile), /^AlirDrive-LiveQA-[a-z0-9]+$/, "Use a named AlirDrive live QA profile.");
+if (!packagedFeatureQa) {
+  assert.equal(dirname(profile).toLowerCase(), resolve(tmpdir()).toLowerCase(), "Use an isolated temporary Windows profile.");
+  assert.match(basename(profile), /^AlirDrive-LiveQA-[a-z0-9]+$/, "Use a named AlirDrive live QA profile.");
+}
 
 async function until(check, message, milliseconds = 15_000) {
   const deadline = Date.now() + milliseconds;
@@ -38,9 +43,11 @@ async function until(check, message, milliseconds = 15_000) {
 const page = await until(async () => {
   try {
     const pages = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
-    return pages.find(item => item.type === "page" && item.url.startsWith("http://127.0.0.1:1420/"));
+    return pages.find(item => item.type === "page" && (packagedFeatureQa
+      ? /^https?:\/\/tauri\.localhost\//.test(item.url)
+      : item.url.startsWith("http://127.0.0.1:1420/")));
   } catch { return null; }
-}, "The isolated AlirDrive development window did not start.", 60_000);
+}, "The isolated AlirDrive QA window did not start.", 60_000);
 const socket = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolveOpen, reject) => {
   socket.onopen = resolveOpen;
@@ -262,6 +269,8 @@ try {
   else if (mode === "--transfer") await transfer();
   else if (mode === "--verify") await verifyAccounts();
   else if (mode === "--lifecycle") await testLifecycle();
+  else if (mode === "--drive-feature") await driveFeatureQa({ call, evaluate, until, accounts: existing, origin: new URL(page.url).origin });
+  else if (mode === "--drive-priority") await drivePriorityQa({ call, until, accounts: existing, origin: new URL(page.url).origin });
   else if (mode === "--upload-capacity") {
     for (const [index, entry] of existing.entries()) {
       const info = await call("account", { name: entry.name });
@@ -271,7 +280,7 @@ try {
   else if (["--upload-benchmark", "--upload-tune", "--upload-comparison"].includes(mode)) {
     await benchmarkUploads({ profile, engine, accounts: existing, call, evaluate, until,
       tune: mode === "--upload-tune", compare: mode === "--upload-comparison" });
-  } else throw new Error("Use --connect, --verify, --transfer, --lifecycle, --upload-capacity, --upload-benchmark, --upload-tune or --upload-comparison.");
+  } else throw new Error("Use --connect, --verify, --transfer, --lifecycle, --drive-feature, --drive-priority, --upload-capacity, --upload-benchmark, --upload-tune or --upload-comparison.");
 } finally {
   socket.close();
 }

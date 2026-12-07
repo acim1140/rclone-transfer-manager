@@ -1,8 +1,8 @@
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUpFromLine, ChevronRight, ClipboardPaste,
   Copy, File, Folder, FolderOpen, FolderPlus, HardDrive, Info, LayoutGrid, List, Pencil,
-  RefreshCw, Scissors, Search, Trash2,
+  RefreshCw, Scissors, Search, Share2, Trash2,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -12,6 +12,10 @@ import {
 } from "./api";
 import { Empty, ErrorBanner, IconButton, Modal, Skeleton, Spinner } from "./ui";
 import { useI18n } from "./i18n";
+import { Thumbnail } from "./Thumbnails";
+
+const DrivePreview = lazy(() => import("./DrivePreview").then(module => ({ default: module.DrivePreview })));
+const SharingDialog = lazy(() => import("./SharingDialog").then(module => ({ default: module.SharingDialog })));
 
 type Props = {
   account: Remote;
@@ -20,6 +24,7 @@ type Props = {
   shared: boolean;
   settings: Settings;
   enabled: boolean;
+  transferActive: boolean;
   revision: number;
   clipboard: Clipboard | null;
   setClipboard: (value: Clipboard | null) => void;
@@ -32,6 +37,7 @@ type Dialog =
   | { kind: "rename"; item: FileItem }
   | { kind: "details"; item: FileItem }
   | { kind: "preview"; item: FileItem }
+  | { kind: "share"; item: FileItem }
   | { kind: "delete"; items: FileItem[] };
 
 const PAGE_SIZE = 150;
@@ -42,7 +48,7 @@ const OVERSCAN = 12;
 const keyOf = (item: FileItem) => item.ID || item.Path;
 const formatName = (item: FileItem) => item.IsDir ? <Folder className="folder-icon" size={19} /> : <File size={19} />;
 
-export const FileBrowser = memo(function FileBrowser({ account, remotes, accounts, shared, settings, enabled, revision, clipboard, setClipboard, notify }: Props) {
+export const FileBrowser = memo(function FileBrowser({ account, remotes, accounts, shared, settings, enabled, transferActive, revision, clipboard, setClipboard, notify }: Props) {
   const { t, bytes, dateTime, locale, indonesian } = useI18n();
   const collator = useMemo(() => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }), [locale]);
   const typeName = (item: FileItem) => item.IsDir ? t("file.folder") : (item.Name.match(/\.([^.]+)$/)?.[1].toUpperCase() ?? t("file.file"));
@@ -121,13 +127,13 @@ export const FileBrowser = memo(function FileBrowser({ account, remotes, account
   }, [location, viewingDrives, refresh, revision, enabled]);
 
   useEffect(() => {
-    if (!dialog || dialog.kind !== "preview") return;
+    if (!dialog || dialog.kind !== "preview" || account.type === "drive") return;
     let active = true;
     void call<Preview>("preview", { location: { ...location, path: join(location.path, dialog.item.Path) } })
       .then(value => { if (active) setPreview(value); })
       .catch(e => { if (active) setFormError(errorText(e)); });
     return () => { active = false; };
-  }, [dialog, location]);
+  }, [account.type, dialog, location]);
 
   useEffect(() => {
     setHoverTarget(null);
@@ -525,7 +531,11 @@ export const FileBrowser = memo(function FileBrowser({ account, remotes, account
                 setMenu({ x: rect.left, y: rect.bottom, item });
               }
             }} onClick={e => { if (e.detail === 0) { e.stopPropagation(); open(item); } }}>
-              {formatName(item)}<span>{item.Name}</span>
+              {layout === "grid" && enabled && !dialog && account.type === "drive" && settings.previewThumbnails &&
+                item.ID && /^(image\/|video\/|application\/pdf$)/.test(item.MimeType)
+                ? <Thumbnail remote={account.name} id={item.ID} modified={item.ModTime}
+                    paused={settings.prioritizeTransfers && transferActive} />
+                : formatName(item)}<span>{item.Name}</span>
               {duplicatePaths.has(item.Path) && <small title={t("file.duplicateName")}>{t("file.duplicate")}</small>}
             </button>
             <span className="file-type">{typeName(item)}</span><span className="file-size">{item.IsDir ? "—" : bytes(item.Size)}</span>
@@ -558,6 +568,8 @@ export const FileBrowser = memo(function FileBrowser({ account, remotes, account
         <button role="menuitem" disabled={menuDisabled} onClick={() => { closeMenu(true); storeSelection(menuItems, "move"); }}><Scissors size={15} /> {t("file.cut")}</button>
         <button role="menuitem" disabled={menuItems.length !== 1 || menuDisabled} onClick={() => show({ kind: "rename", item: menu.item! })}><Pencil size={15} /> {t("file.rename")}</button>
         <button role="menuitem" onClick={() => show({ kind: "details", item: menu.item! })}><Info size={15} /> {t("file.properties")}</button>
+        {account.type === "drive" && menu.item.ID && menuItems.length === 1 &&
+          <button role="menuitem" onClick={() => show({ kind: "share", item: menu.item! })}><Share2 size={15} /> {t("sharing.title")}</button>}
         <button role="menuitem" className="danger-text" disabled={menuDisabled} onClick={() => show({ kind: "delete", items: menuItems })}>
           <Trash2 size={15} /> {account.type === "drive" ? t("file.trash") : t("file.delete")}</button>
       </> : <>
@@ -566,7 +578,14 @@ export const FileBrowser = memo(function FileBrowser({ account, remotes, account
         <button role="menuitem" disabled={!clipboard} onClick={() => { closeMenu(true); void paste(); }}><ClipboardPaste size={15} /> {t("file.paste")}</button>
       </>}
     </div>}
-    {dialog && <Modal title={dialog.kind === "folder" ? t("file.newFolder") : dialog.kind === "rename" ? t("file.rename")
+    {enabled && dialog?.kind === "share" && <Suspense fallback={null}><SharingDialog item={{ remote: account.name, id: dialog.item.ID }}
+      name={dialog.item.Name} onClose={() => setDialog(null)} notify={notify} /></Suspense>}
+    {enabled && dialog?.kind === "preview" && account.type === "drive" &&
+      <Suspense fallback={null}><DrivePreview remote={account.name} id={dialog.item.ID} name={dialog.item.Name}
+        paused={settings.prioritizeTransfers && transferActive} onClose={() => setDialog(null)}
+        onDownload={() => void download([dialog.item], true)} /></Suspense>}
+    {dialog && dialog.kind !== "share" && !(dialog.kind === "preview" && account.type === "drive") &&
+      <Modal title={dialog.kind === "folder" ? t("file.newFolder") : dialog.kind === "rename" ? t("file.rename")
       : dialog.kind === "delete" ? (account.type === "drive" ? t("file.trashTitle") : t("file.deleteTitle")) : dialog.item.Name}
       busy={busy} onClose={() => setDialog(null)}>
       {formError && <ErrorBanner message={formError} />}

@@ -29,10 +29,14 @@ pub struct Settings {
     pub concurrency: u8,
     pub files_per_job: u8,
     pub bandwidth_kib: u32,
+    pub network_bind: String,
     pub retries: u8,
     pub timeout_seconds: u32,
     pub drive_chunk_mib: u16,
     pub notifications: bool,
+    pub prioritize_transfers: bool,
+    pub preview_thumbnails: bool,
+    pub preview_cache_mib: u8,
     #[serde(rename = "googleProfilePhoto", skip_serializing)]
     legacy_google_profile_photo: Option<bool>,
 }
@@ -67,10 +71,14 @@ impl Default for Settings {
             concurrency: 2,
             files_per_job: 4,
             bandwidth_kib: 0,
+            network_bind: String::new(),
             retries: 3,
             timeout_seconds: 60,
             drive_chunk_mib: 32,
             notifications: true,
+            prioritize_transfers: true,
+            preview_thumbnails: true,
+            preview_cache_mib: 8,
             legacy_google_profile_photo: None,
         }
     }
@@ -90,6 +98,34 @@ impl Settings {
             || ![8, 16, 32, 64, 128, 256].contains(&self.drive_chunk_mib)
         {
             return Err("A transfer setting is outside its allowed range.".into());
+        }
+        let mut network_addresses = std::collections::HashSet::new();
+
+        for address in self.network_bind.split(',').filter(|_| {
+            !self.network_bind.is_empty() && self.network_bind != "auto"
+        }) {
+            let ip = address.trim()
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| "Enter valid IPv4 addresses separated by commas.")?;
+
+            if !network_addresses.insert(ip) {
+                return Err("Duplicate network adapter address.".into());
+            }
+
+            if network_addresses.len() > 8 {
+                return Err("Select at most eight network addresses.".into());
+            }
+
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+            {
+                return Err("Choose a valid network adapter IPv4 address.".into());
+            }
+        }
+        if self.preview_cache_mib > 64 {
+            return Err("Preview cache must be between 0 and 64 MiB.".into());
         }
         if !self.executable.is_empty() {
             let path = local_path(&self.executable)?;

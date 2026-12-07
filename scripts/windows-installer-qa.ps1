@@ -1,4 +1,4 @@
-param([switch] $UseInstalledLegacy, [switch] $KeepTestInstalls)
+param([switch] $UseInstalledLegacy, [switch] $KeepTestInstalls, [string] $FeatureQaOrigin)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -15,6 +15,19 @@ $entries = @(
     @{ Name = 'Rclone Transfer Manager'; Version = '0.3.1'; Binary = 'rclone-transfer-manager.exe'; Directory = (Join-Path $root 'legacy') },
     @{ Name = 'AlirDrive'; Version = $candidateVersion; Binary = 'alirdrive.exe'; Directory = (Join-Path $root 'alirdrive') }
 )
+if ($FeatureQaOrigin) {
+    $seed = (Resolve-Path -LiteralPath $FeatureQaOrigin).Path
+    if ((Split-Path -Parent $seed) -ne (Resolve-Path -LiteralPath $env:TEMP).Path -or
+        (Split-Path -Leaf $seed) -notmatch '^AlirDrive-LiveQA-[a-z0-9]+$') { throw 'Use the designated isolated QA profile.' }
+    $paired = Join-Path $target 'qa-transfer-first'
+    $qaName = 'AlirDrive Feature QA'
+    $qaSetup = $qaName + '_' + $candidateVersion + '_x64-setup.exe'
+    $qaInstall = Join-Path $root 'feature'
+    $entries = @(
+        @{ Name = $qaName; Version = $candidateVersion; Binary = 'alirdrive.exe'; Directory = $qaInstall; Installer = (Join-Path $paired ('baseline\' + $qaSetup)) },
+        @{ Name = $qaName; Version = $candidateVersion; Binary = 'alirdrive.exe'; Directory = $qaInstall; Installer = (Join-Path $paired ('candidate\' + $qaSetup)); IsUpgrade = $true }
+    )
+}
 $existingLegacy = $null
 foreach ($entry in $entries) {
     $key = Join-Path $reg $entry.Name
@@ -36,19 +49,27 @@ foreach ($entry in $entries) {
         throw 'An existing installation occupies a required Programs entry. Use a disposable Windows account.'
     }
 }
-if (Get-Process -Name alirdrive,rclone-transfer-manager -ErrorAction SilentlyContinue) {
+$openApps = @(Get-Process -Name alirdrive,rclone-transfer-manager -ErrorAction SilentlyContinue)
+if ($FeatureQaOrigin) {
+    $openApps = @($openApps | Where-Object { $_.Path -like "$paired\*" -or $_.MainWindowTitle -eq $qaName })
+    if (Get-NetTCPConnection -LocalPort 9247 -State Listen -ErrorAction SilentlyContinue) {
+        throw 'Another session owns the packaged QA DevTools port.'
+    }
+}
+if ($openApps) {
     throw 'Close existing application windows before running the isolated installer test.'
 }
 if ($root -match '[\r\n"]') { throw 'Invalid installer test path.' }
 
 $appData = Join-Path $env:LOCALAPPDATA 'io.github.acim1140.rclonetransfermanager'
+if ($FeatureQaOrigin) { $appData += '.featureqa' }
 $legacyConfig = Join-Path $env:APPDATA 'rclone\rclone.conf'
 function Get-ProfileFingerprints {
     $files = [ordered]@{}
     foreach ($name in 'settings.json','transfers.json','rclone.conf','rclone.dpapi.json','identities.dpapi.json') {
         $files[$name] = Join-Path $appData $name
     }
-    $files['legacy Rclone config'] = $legacyConfig
+    if (!$FeatureQaOrigin) { $files['legacy Rclone config'] = $legacyConfig }
     if (Test-Path -LiteralPath $files['settings.json'] -PathType Leaf) {
         $settings = Get-Content -LiteralPath $files['settings.json'] -Raw | ConvertFrom-Json
         if ($settings.configPath -and [IO.Path]::IsPathRooted($settings.configPath)) {
@@ -71,6 +92,18 @@ function Invoke-WizardPage($process, $entry) {
     if ($handle -eq [IntPtr]::Zero) { return }
     $window = $automation::FromHandle($handle)
     $controls = $window.FindAll($tree::Descendants, $continuous)
+    if ($entry.IsUpgrade) {
+        $reinstall = $controls | Where-Object {
+            $_.Current.ControlType -eq [Windows.Automation.ControlType]::RadioButton -and
+            !$_.Current.IsOffscreen -and $_.Current.Name -match 'Add/Reinstall components|Pasang ulang'
+        } | Select-Object -First 1
+        if ($reinstall) {
+            $choice = $reinstall.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+            if (!$choice.Current.IsSelected) { $choice.Select() }
+            if (!$choice.Current.IsSelected) { throw 'The wizard did not select reinstall.' }
+            $entry.ConfirmedReinstall = $true
+        }
+    }
     $next = $controls | Where-Object {
         $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
         $_.Current.IsEnabled -and !$_.Current.IsOffscreen -and
@@ -118,9 +151,12 @@ function Invoke-WizardPage($process, $entry) {
 
 function Install-QA($entry) {
     $entry.ConfirmedDirectory = $false
-    $installer = Join-Path $bundles ($entry.Name + '_' + $entry.Version + '_x64-setup.exe')
+    $installer = if ($entry.Installer) { $entry.Installer } else { Join-Path $bundles ($entry.Name + '_' + $entry.Version + '_x64-setup.exe') }
     if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Installer unavailable: $($entry.Name)" }
-    if (Test-Path -LiteralPath $entry.Directory) { throw 'Expected an unused program directory.' }
+    if ($entry.IsUpgrade) {
+        $previous = Get-ItemProperty -LiteralPath (Join-Path $reg $entry.Name)
+        if ($previous.InstallLocation.Trim('"') -ne $entry.Directory) { throw 'The prior registration is outside this QA installation.' }
+    } elseif (Test-Path -LiteralPath $entry.Directory) { throw 'Expected an unused program directory.' }
     $process = Start-Process -FilePath $installer -ArgumentList ("/D=" + $entry.Directory) -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(100)
     while (!$process.HasExited -and [DateTime]::UtcNow -lt $deadline) {
@@ -137,7 +173,7 @@ function Install-QA($entry) {
         !(Test-Path -LiteralPath (Join-Path $entry.Directory $entry.Binary) -PathType Leaf)) {
         throw "The wizard did not install the expected QA program: $($entry.Name)"
     }
-    if ($entry.Name -eq 'AlirDrive') {
+    if ($entry.Name -like 'AlirDrive*') {
         $rclone = Join-Path $entry.Directory 'rclone\rclone.exe'
         if (!(Test-Path -LiteralPath $rclone -PathType Leaf)) { throw 'The installed Rclone executable was missing.' }
         $version = @(& $rclone version)
@@ -146,10 +182,23 @@ function Install-QA($entry) {
     # The installer can start the app after exiting, so verify finish before
     # recording the profile check or starting cleanup.
     Start-Sleep -Milliseconds 1500
-    if (Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($entry.Binary)) -ErrorAction SilentlyContinue) {
+    $startedApps = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($entry.Binary)) -ErrorAction SilentlyContinue)
+    if ($FeatureQaOrigin) {
+        $startedApps = @($startedApps | Where-Object Path -eq (Join-Path $entry.Directory $entry.Binary))
+        foreach ($instance in $startedApps) {
+            if (!$instance.HasExited) { [void]$instance.CloseMainWindow() }
+            if (!$instance.WaitForExit(7000)) { throw 'The disposable QA app launched by the wizard did not close.' }
+        }
+        $startedApps = @($startedApps | Where-Object { !$_.HasExited })
+    }
+    if ($startedApps) {
         throw 'The installed app started from the wizard. Close it before rerunning the profile check.'
     }
-    Write-Output "PASS $($entry.Name) interactive NSIS wizard into an empty program directory."
+    if ($entry.IsUpgrade) {
+        Write-Output 'PASS same-version NSIS wizard finished in the existing QA installation directory.'
+        if ($entry.ConfirmedReinstall) { Write-Output 'Observed the Add/Reinstall maintenance option.' }
+    }
+    else { Write-Output "PASS $($entry.Name) interactive NSIS wizard into an empty program directory." }
 }
 
 function Uninstall-QA($entry) {
@@ -176,6 +225,54 @@ function Assert-ProfileFingerprints($phase) {
     $current = Get-ProfileFingerprints
     $changed = @($before.Keys | Where-Object { $before[$_] -ne $current[$_] })
     if ($changed.Count -gt 0) { throw "Local data changed $phase at $($changed -join ', ')." }
+}
+if ($FeatureQaOrigin) {
+    $credentialFiles = 'rclone.conf','rclone.dpapi.json','identities.dpapi.json'
+    foreach ($name in $credentialFiles) {
+        if (Test-Path -LiteralPath (Join-Path $appData $name)) { throw 'A packaged test still owns the QA profile.' }
+    }
+    try {
+        $sevenZip = (Resolve-Path -LiteralPath (Join-Path $target 'qa-nsis-inspection/tools/Files/7-Zip/7z.exe')).Path
+        $payloads = foreach ($side in 'baseline','candidate') {
+            $entry = $entries[[int]($side -eq 'candidate')]
+            $destination = Join-Path $root ('payload-' + $side)
+            & $sevenZip x $entry.Installer "-o$destination" '-y' 'alirdrive.exe' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not verify the NSIS executable payload.' }
+            (Get-FileHash -LiteralPath (Join-Path $destination 'alirdrive.exe')).Hash
+        }
+        if ($payloads[0] -eq $payloads[1]) { throw 'The two NSIS executables unexpectedly match.' }
+        Install-QA $entries[0]
+        Assert-ProfileFingerprints 'after clean installation'
+        $exe = Join-Path $entries[0].Directory 'alirdrive.exe'
+        if ((Get-FileHash -LiteralPath $exe).Hash -ne $payloads[0]) { throw 'Installed baseline executable did not match the NSIS payload.' }
+        foreach ($name in $credentialFiles) { Copy-Item -LiteralPath (Join-Path $seed $name) -Destination (Join-Path $appData $name) }
+        if (!(Test-Path -LiteralPath (Join-Path $appData 'settings.json')) -or !(Test-Path -LiteralPath (Join-Path $appData 'transfers.json'))) {
+            throw 'Run the release benchmark first to generate QA settings and history.'
+        }
+        $before = Get-ProfileFingerprints
+        Install-QA $entries[1]
+        Assert-ProfileFingerprints 'after the same-version wizard'
+        if ((Get-FileHash -LiteralPath $exe).Hash -ne $payloads[1]) { throw 'Installed candidate executable did not match the NSIS payload.' }
+        Write-Output 'PASS encrypted account configuration, settings and transfer history survived byte for byte.'
+        $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $root 'webview'
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9247 --remote-debugging-address=127.0.0.1'
+        $installedApp = Start-Process -FilePath $exe -WorkingDirectory $entries[1].Directory -WindowStyle Normal -PassThru
+        try {
+            & node (Join-Path $PSScriptRoot 'windows-google-qa.mjs') $appData --verify
+            if ($LASTEXITCODE -ne 0) { throw 'The installed app could not reopen the QA accounts.' }
+        } finally {
+            if (!$installedApp.HasExited) { [void]$installedApp.CloseMainWindow(); [void]$installedApp.WaitForExit(6000) }
+        }
+    } finally {
+        if (!$installedApp -or $installedApp.HasExited) {
+            foreach ($name in $credentialFiles) {
+                $copy = Join-Path $appData $name
+                if (Test-Path -LiteralPath $copy -PathType Leaf) { Remove-Item -LiteralPath $copy }
+            }
+            if (!$KeepTestInstalls) { Uninstall-QA $entries[0] }
+        }
+    }
+    return
 }
 $testInstalls = @($entries | Where-Object { !$existingLegacy -or $_.Name -ne 'Rclone Transfer Manager' })
 try {

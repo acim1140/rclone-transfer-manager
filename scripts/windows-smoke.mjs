@@ -260,6 +260,10 @@ try {
     assert.equal(settings.filesPerJob, 8);
     assert.equal(settings.driveChunkMib, 32);
     assert.equal(settings.bandwidthKib, 0);
+    assert.equal(settings.prioritizeTransfers, false);
+    assert.equal(settings.previewThumbnails, false);
+    assert.equal(settings.previewCacheMib, 12);
+    await call("save_settings", { settings: { ...settings, prioritizeTransfers: true, previewThumbnails: true, previewCacheMib: 8 } });
     console.log("PASS persisted settings, High Performance preset, and transfer history after restart");
   } else if (process.argv.includes("--large")) {
     const folder = "many-files-" + Date.now();
@@ -511,7 +515,8 @@ try {
       throw new Error("The network failure fixture is unavailable");
     }
     const persisted = await call("get_settings");
-    await call("save_settings", { settings: { ...persisted, concurrency: 4, filesPerJob: 8, driveChunkMib: 32, bandwidthKib: 0 } });
+    await call("save_settings", { settings: { ...persisted, concurrency: 4, filesPerJob: 8, driveChunkMib: 32, bandwidthKib: 0,
+      prioritizeTransfers: false, previewThumbnails: false, previewCacheMib: 12 } });
     assert.equal(runtimeErrors.length, 0, runtimeErrors.join("\n"));
     console.log("PASS no WebView2 JavaScript exceptions or browser error log entries");
   }

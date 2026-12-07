@@ -277,7 +277,7 @@ fn drive_credentials(
         .ok_or_else(|| "Google Drive access expired. Reconnect this account.".into())
 }
 
-fn remote_token(engine: &Engine, settings: &Settings, name: &str) -> Result<String> {
+pub(crate) fn remote_token(engine: &Engine, settings: &Settings, name: &str) -> Result<String> {
     Ok(drive_credentials(engine, settings, name, false)?.access_token)
 }
 
@@ -701,6 +701,10 @@ pub async fn change_account(
             Ok(None)
         }
     }).await;
+    if result.is_ok() {
+        state.drive.reset();
+        state.media.reset();
+    }
     if focus && result.is_ok() {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.unminimize();
