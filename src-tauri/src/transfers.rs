@@ -660,7 +660,7 @@ fn cancelled(model: &AppState, id: u64) -> bool {
 
 // Conservative parallel download: only new, uniquely named Drive binary files.
 fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings,
-    job: &Job, executable: &Path, destination: &Endpoint, source_target: &str) -> Result<Option<String>> {
+    job: &Job, _executable: &Path, destination: &Endpoint, source_target: &str) -> Result<Option<String>> {
     use std::io::{Read, Write, Seek, SeekFrom};
     use sha2::{Digest, Sha256};
     use std::collections::VecDeque;
@@ -980,7 +980,7 @@ pub(crate) fn clean_stale_worker_lists(_data_dir: &Path) -> usize { 0 }
 
 // V3C.2: conservative folder copies, with disjoint file lists per adapter.
 #[allow(clippy::too_many_arguments)]
-fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: &Job,
+fn parallel_folder(model: &Arc<AppState>, app: &AppHandle, settings: &Settings, job: &Job,
     executable: &Path, destination: &Endpoint, source_target: &str, existing: Option<bool>) -> Result<Option<String>> {
     let req = &job.request;
     if !req.directory || req.conflict != Conflict::Skip || req.action != Action::Copy || settings.bandwidth_kib != 0
