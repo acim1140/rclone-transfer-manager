@@ -659,7 +659,7 @@ fn cancelled(model: &AppState, id: u64) -> bool {
 
 
 // Conservative parallel download: only new, uniquely named Drive binary files.
-fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
+fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings,
     job: &Job, executable: &Path, destination: &Endpoint, source_target: &str) -> Result<Option<String>> {
     use std::io::{Read, Write, Seek, SeekFrom};
     use sha2::{Digest, Sha256};
@@ -670,7 +670,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
     if model.settings.lock().network_bind != "auto" { return Ok(None) }
     if files::location_remote(&model.engine, settings, location, false)?.kind != "drive" { return Ok(None) }
     let adapters = crate::network::discover_adapters().unwrap_or_default();
-    if adapters.iter().filter(|a| a.eligible && !a.ipv4.is_empty()).count() < 2 { return Ok(None) }
+    if adapters.iter().filter(|a| a.eligible && !a.ipv4.is_empty()).count() < 1 { return Ok(None) }
     {
         let q = model.queue.queue.lock();
         if q.records.iter().any(|r| r.job.id != job.id && r.job.status.executing()) { return Ok(None) }
@@ -683,6 +683,9 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
     let Some(hash) = meta.hashes.iter().find(|(k,v)| k.eq_ignore_ascii_case("sha256") && v.len()==64).map(|(_,v)| v.to_lowercase()) else { return Ok(None) };
     if meta.size < 128*1024*1024 || meta.id.is_empty() { return Ok(None) }
     let total = meta.size as u64;
+    let item = crate::drive_api::DriveItem { remote: location.remote.clone(), id: meta.id.clone() };
+    if tauri::async_runtime::block_on(crate::drive_api::DriveApi::token(model, &item, None)).is_err() { return Ok(None); }
+    let url = item.url(&[]);
     let dest = Path::new(path);
     let parent = dest.parent().ok_or("Missing destination folder")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -722,7 +725,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
         if let Some(r) = q.records.iter_mut().find(|r| r.job.id==job.id) {
             r.job.resolved_destination=Some(destination.clone()); r.job.status=Status::Running;
             r.job.checkpoint = Some(temp.clone());
-            log(&mut r.job,"Parallel V3B: persistent range recovery".into()); publish(app,&r.job);
+            log(&mut r.job,"Parallel V5.3: HTTP segmented checkpoint recovery".into()); publish(app,&r.job);
         }
         model.queue.persist(&mut q)?;
     }
@@ -749,6 +752,8 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
     }
     let started = Instant::now();
     let mut stalled_rounds = 0u32;
+    let live = Mutex::new(HashMap::<u64,u64>::new());
+    let last_update = Mutex::new(Instant::now());
     while pending.lock().2 < total {
         if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
         let before = pending.lock().2;
@@ -769,16 +774,27 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
             thread::sleep(std::time::Duration::from_secs(2));
             continue;
         }
+        let token = tauri::async_runtime::block_on(crate::drive_api::DriveApi::token(model, &item, None))?;
         let result: Result<()> = thread::scope(|scope| {
         let mut workers = Vec::new();
-        for ip in current_links.iter().take(4) {
+        let slots = if current_links.len() == 1 { 4 } else { 2 };
+        for ip in current_links.iter().take(4).flat_map(|ip| std::iter::repeat_n(ip, slots)) {
+            let token = &token;
+            let url = &url;
+            let live = &live;
+            let last_update = &last_update;
             let pending = &pending;
             let assembled = &assembled;
             let temp = &temp;
             workers.push(scope.spawn(move || -> Result<()> {
                 let mut out = std::fs::OpenOptions::new().write(true).open(assembled).map_err(|e|e.to_string())?;
-                let mut buf = vec![0u8;256*1024];
-                for _ in 0..2 {
+                let address = ip.parse::<std::net::IpAddr>().map_err(|_| "Invalid adapter address")?;
+                let client = reqwest::Client::builder().https_only(true)
+                    .redirect(reqwest::redirect::Policy::none()).local_address(address)
+                    .connect_timeout(std::time::Duration::from_secs(8))
+                    .read_timeout(std::time::Duration::from_secs(15))
+                    .build().map_err(|_| "Cannot initialize range client")?;
+                loop {
                     if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
                     let task = {
                         let mut p = pending.lock();
@@ -788,32 +804,41 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                     let Some((offset,count)) = task else { thread::sleep(std::time::Duration::from_millis(100)); continue; };
                     let attempt = (|| -> Result<()> {
                         out.seek(SeekFrom::Start(offset)).map_err(|e|e.to_string())?;
-                        let mut cmd = model.engine.command(executable,settings);
-                        cmd.args(["cat","--bind",ip,"--retries","1","--low-level-retries","1","--contimeout","10s","--timeout","30s","--offset",&offset.to_string(),"--count",&count.to_string(),"--",source_target]);
-                        let (child,mut stdout,stderr) = {
-                            let mut q = model.queue.queue.lock();
-                            if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) { return Err("Transfer cancelled.".into()); }
-                            let p = model.engine.spawn(cmd)?;
-                            q.children.entry(job.id).or_default().push(p.0.clone()); p
-                        };
-                        let drain = thread::spawn(move || io::copy(&mut BufReader::new(stderr), &mut io::sink()));
-                        let copied = (|| -> Result<()> {
-                            let mut n = 0u64;
-                            loop {
-                                let got = stdout.read(&mut buf).map_err(|e|e.to_string())?;
-                                if got == 0 { break; }
-                                n += got as u64;
-                                if n > count || cancelled(model,job.id) { return Err("Invalid or cancelled range".into()); }
-                                out.write_all(&buf[..got]).map_err(|e|e.to_string())?;
+                        tauri::async_runtime::block_on(async {
+                            let end = offset + count - 1;
+                            let expected = format!("bytes {offset}-{end}/{total}");
+                            let mut response = client.get(url.clone())
+                                .query(&[("alt","media"),("supportsAllDrives","true")])
+                                .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+                                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                                .bearer_auth(token.as_ref()).send().await.map_err(|_| crate::drive_api::NETWORK)?;
+                            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                                || response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v|v.to_str().ok()) != Some(expected.as_str()) {
+                                return Err("Unexpected HTTP range response".into());
                             }
-                            if n != count { return Err("Incorrect range length".into()); } Ok(())
-                        })();
-                        if copied.is_err() { engine::terminate(&child); }
-                        drop(stdout);
-                        let status = model.engine.wait(&child,None); let _ = drain.join();
-                        { let mut q = model.queue.queue.lock(); if let Some(children) = q.children.get_mut(&job.id) { children.retain(|c| !Arc::ptr_eq(c,&child)); } }
-                        copied?;
-                        if !status?.success() { return Err("Range worker failed".into()); }
+                            let mut n = 0u64;
+                            while let Some(bytes) = response.chunk().await.map_err(|_| crate::drive_api::NETWORK)? {
+                                if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+                                n += bytes.len() as u64;
+                                if n > count { return Err("Incorrect range length".into()); }
+                                out.write_all(&bytes).map_err(|e|e.to_string())?;
+                                live.lock().insert(offset,n);
+                                let mut last = last_update.lock();
+                                if last.elapsed().as_millis() >= 250 {
+                                    let committed = pending.lock().2;
+                                    let bytes = (committed + live.lock().values().sum::<u64>()).min(total);
+                                    let mut q = model.queue.queue.lock();
+                                    if let Some(r) = q.records.iter_mut().find(|r|r.job.id==job.id) {
+                                        r.job.progress.bytes=bytes; r.job.progress.total_bytes=total;
+                                        r.job.progress.speed=bytes.saturating_sub(recovered) as f64/started.elapsed().as_secs_f64().max(0.001);
+                                        publish(app,&r.job);
+                                    }
+                                    *last = Instant::now();
+                                }
+                            }
+                            if n != count { return Err("Incorrect range length".into()); }
+                            Ok::<(),String>(())
+                        })?;
                         out.sync_data().map_err(|e|e.to_string())?;
                         let marker = temp.join(format!("range-{offset}.done"));
                         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker).map_err(|e|e.to_string())?;
@@ -823,6 +848,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                         Ok(())
                     })();
                     let mut p = pending.lock(); p.1 -= 1;
+                    live.lock().remove(&offset);
                     if let Err(error) = attempt {
                         p.0.push_front((offset,count));
                         let mut q = model.queue.queue.lock();
@@ -832,7 +858,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                         return Err(error);
                     }
                     p.2 += count;
-                    let bytes = p.2;
+                    let bytes = (p.2 + live.lock().values().sum::<u64>()).min(total);
                     let mut q = model.queue.queue.lock();
                     if let Some(r) = q.records.iter_mut().find(|r|r.job.id==job.id) {
                         r.job.progress.bytes=bytes; r.job.progress.total_bytes=total;
@@ -840,7 +866,6 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                         publish(app,&r.job);
                     }
                 }
-                Ok(())
             }));
         }
         for worker in workers { let _ = worker.join().map_err(|_| "Range worker panicked".to_string())?; }
@@ -1223,7 +1248,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     }
     let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
     let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
-    if total == 0 || !meta.capabilities.can_download
+    if total == 0 || (mode == "auto" && total >= 128 * 1024 * 1024) || !meta.capabilities.can_download
         || meta.mime_type.starts_with("application/vnd.google-apps.") {
         return Ok(None);
     }
