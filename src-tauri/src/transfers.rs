@@ -1169,7 +1169,7 @@ fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: 
 }
 
 
- // Experimental native path: new small binary files only. Other transfers retain Rclone.
+// Experimental native path: new binary files on system-default networking.
 async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings, job: &Job) -> Result<Option<String>> {
     use crate::drive_api::{self, DriveApi, DriveItem};
     use sha2::{Digest, Sha256};
@@ -1211,7 +1211,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     }
     let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
     let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
-    if total == 0 || total >= 128 * 1024 * 1024 || !meta.capabilities.can_download
+    if total == 0 || !meta.capabilities.can_download
         || meta.mime_type.starts_with("application/vnd.google-apps.") {
         return Ok(None);
     }
@@ -1241,7 +1241,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
     let cleanup = Cleanup(temp);
     // Declare file after cleanup so Windows closes the handle before cleanup on error.
-    let mut file = std::io::BufWriter::new(file);
+    let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
     {
         let mut q = model.queue.queue.lock();
         if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) { return Err("Transfer cancelled.".into()); }
@@ -1261,7 +1261,23 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     let mut last = Instant::now();
     loop {
         if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
-        let Some(chunk) = response.chunk().await.map_err(|_| drive_api::NETWORK)? else { break };
+        let chunk = tokio::select! {
+            result = response.chunk() => result.map_err(|_| drive_api::NETWORK)?,
+            _ = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if cancelled(model, job.id) || model.engine.is_shutting_down() { break; }
+                }
+            } => return Err("Transfer cancelled.".into()),
+        };
+        let Some(chunk) = chunk else { break };
+        if received == 0 {
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                log(&mut r.job, format!("Native download: first bytes in {} ms", start.elapsed().as_millis()));
+                publish(app, &r.job);
+            }
+        }
         received = received.checked_add(chunk.len() as u64).ok_or("Invalid download length.")?;
         if received > total { return Err("Drive returned unexpected download length.".into()); }
         file.write_all(&chunk).map_err(|e| e.to_string())?;
