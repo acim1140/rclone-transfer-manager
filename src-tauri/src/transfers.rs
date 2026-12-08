@@ -751,6 +751,11 @@ fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings
         }
     }
     let started = Instant::now();
+    let boost = std::env::var("ALIRDRIVE_NETWORK_BOOST").as_deref() == Ok("1");
+    let mut single_slots = 2usize;
+    let mut previous_rate = 0.0f64;
+    let mut previous_slots = 2usize;
+    let mut probing = true;
     let mut stalled_rounds = 0u32;
     let live = Mutex::new(HashMap::<u64,u64>::new());
     let last_update = Mutex::new(Instant::now());
@@ -775,9 +780,18 @@ fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings
             continue;
         }
         let token = tauri::async_runtime::block_on(crate::drive_api::DriveApi::token(model, &item, None))?;
+        let adaptive = boost && current_links.len() == 1;
+        let round_start = Instant::now();
+        let round_slots = if adaptive { single_slots } else if current_links.len() == 1 { 4 } else { 2 };
+        if adaptive {
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                log(&mut r.job, format!("Network Boost V6.2: HTTP/1.1, {round_slots} streams")); publish(app, &r.job);
+            }
+        }
         let result: Result<()> = thread::scope(|scope| {
         let mut workers = Vec::new();
-        let slots = if current_links.len() == 1 { 4 } else { 2 };
+        let slots = round_slots;
         for ip in current_links.iter().take(4).flat_map(|ip| std::iter::repeat_n(ip, slots)) {
             let token = &token;
             let url = &url;
@@ -789,12 +803,14 @@ fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings
             workers.push(scope.spawn(move || -> Result<()> {
                 let mut out = std::fs::OpenOptions::new().write(true).open(assembled).map_err(|e|e.to_string())?;
                 let address = ip.parse::<std::net::IpAddr>().map_err(|_| "Invalid adapter address")?;
-                let client = reqwest::Client::builder().https_only(true).http2_adaptive_window(true).tcp_nodelay(true)
+                let client = reqwest::Client::builder().https_only(true).http1_only().tcp_nodelay(true)
                     .redirect(reqwest::redirect::Policy::none()).local_address(address)
                     .connect_timeout(std::time::Duration::from_secs(8))
                     .read_timeout(std::time::Duration::from_secs(15))
                     .build().map_err(|_| "Cannot initialize range client")?;
+                let mut completed = 0usize;
                 loop {
+                    if adaptive && completed >= 1 { return Ok(()); }
                     if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
                     let task = {
                         let mut p = pending.lock();
@@ -858,6 +874,7 @@ fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings
                         return Err(error);
                     }
                     p.2 += count;
+                    completed += 1;
                     let bytes = (p.2 + live.lock().values().sum::<u64>()).min(total);
                     let mut q = model.queue.queue.lock();
                     if let Some(r) = q.records.iter_mut().find(|r|r.job.id==job.id) {
@@ -872,6 +889,18 @@ fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings
         Ok(())
     });
         result?;
+        let delta = pending.lock().2.saturating_sub(before);
+        if adaptive && delta >= (round_slots as u64) * chunk && probing {
+            let rate = delta as f64 / round_start.elapsed().as_secs_f64().max(0.001);
+            if previous_rate == 0.0 {
+                previous_rate = rate;
+                previous_slots = single_slots;
+                single_slots = 4;
+            } else {
+                if rate < previous_rate * 1.10 { single_slots = previous_slots; }
+                probing = false;
+            }
+        }
         if pending.lock().2 == before {
             stalled_rounds += 1;
             if stalled_rounds >= 12 { return Err("No network progress after 12 recovery rounds".into()); }
@@ -1283,6 +1312,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     }
     let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
     let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
+    if mode == "auto" && total >= 128 * 1024 * 1024 && std::env::var("ALIRDRIVE_NETWORK_BOOST").as_deref() == Ok("1") { return Ok(None); }
     if total == 0 || !meta.capabilities.can_download
         || meta.mime_type.starts_with("application/vnd.google-apps.") {
         return Ok(None);
