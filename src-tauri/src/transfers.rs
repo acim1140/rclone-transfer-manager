@@ -1341,7 +1341,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             r.job.status = Status::Running;
             r.job.progress.total_bytes = total;
             r.job.progress.total_transfers = 1;
-            log(&mut r.job, format!("Performance V6.3: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
+            log(&mut r.job, format!("Performance V6.4: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
             publish(app, &r.job);
         }
         model.queue.persist(&mut q)?;
@@ -1352,9 +1352,16 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     let mut last = Instant::now();
     let mut sample_bytes = 0u64;
     let mut smoothed_speed = 0.0f64;
+    let mut peak_speed = 0.0f64;
+    let mut network_time = Duration::ZERO;
+    let mut write_time = Duration::ZERO;
+    let mut hash_time = Duration::ZERO;
+    let mut ui_time = Duration::ZERO;
+    let mut chunks = 0u64;
     let mut cancel_tick = tokio::time::interval(Duration::from_millis(100));
     cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let wait_start = Instant::now();
         let chunk = {
             let next = response.chunk();
             tokio::pin!(next);
@@ -1368,7 +1375,9 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
                 }
             }
         };
+        network_time += wait_start.elapsed();
         let Some(chunk) = chunk else { break };
+        chunks += 1;
         if received == 0 {
             let mut q = model.queue.queue.lock();
             if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
@@ -1378,10 +1387,16 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
         }
         received = received.checked_add(chunk.len() as u64).ok_or("Invalid download length.")?;
         if received > total { return Err("Drive returned unexpected download length.".into()); }
+        let phase = Instant::now();
         file.write_all(&chunk).map_err(|e| e.to_string())?;
+        write_time += phase.elapsed();
+        let phase = Instant::now();
         digest.update(&chunk);
-        if last.elapsed() >= Duration::from_millis(250) || received == total {
+        hash_time += phase.elapsed();
+        if last.elapsed() >= Duration::from_millis(500) || received == total {
+            let ui_start = Instant::now();
             let instantaneous = received.saturating_sub(sample_bytes) as f64 / last.elapsed().as_secs_f64().max(0.001);
+            if last.elapsed() >= Duration::from_millis(500) { peak_speed = peak_speed.max(instantaneous); }
             smoothed_speed = if smoothed_speed == 0.0 { instantaneous } else { 0.35 * instantaneous + 0.65 * smoothed_speed };
             let speed = smoothed_speed;
             sample_bytes = received;
@@ -1392,6 +1407,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
                 r.job.progress.eta = Some((total-received) as f64 / speed.max(1.0));
                 publish(app, &r.job);
             }
+            ui_time += ui_start.elapsed();
             last = Instant::now();
         }
     }
@@ -1408,7 +1424,8 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
         r.job.progress.bytes = total;
         r.job.progress.transfers = 1;
-        log(&mut r.job, format!("Performance V6.3: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
+        log(&mut r.job, format!("Performance V6.4: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
+        log(&mut r.job, format!("Native diagnostics V6.4: network wait {} ms; disk writes {} ms; SHA-256 {} ms; UI {} ms; chunks {chunks}; peak {:.2} MiB/s; average {:.2} MiB/s", network_time.as_millis(), write_time.as_millis(), hash_time.as_millis(), ui_time.as_millis(), peak_speed / 1048576.0, received as f64 / transfer_start.elapsed().as_secs_f64().max(0.001) / 1048576.0));
         publish(app, &r.job);
     }
     Ok(Some(request.destination.name().to_owned()))
