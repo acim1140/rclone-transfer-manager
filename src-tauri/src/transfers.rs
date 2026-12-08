@@ -670,7 +670,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
     if model.settings.lock().network_bind != "auto" { return Ok(None) }
     if files::location_remote(&model.engine, settings, location, false)?.kind != "drive" { return Ok(None) }
     let adapters = crate::network::discover_adapters().unwrap_or_default();
-    if !adapters.iter().any(|a| a.eligible && !a.ipv4.is_empty()) { return Ok(None) }
+    if adapters.iter().filter(|a| a.eligible && !a.ipv4.is_empty()).count() < 2 { return Ok(None) }
     {
         let q = model.queue.queue.lock();
         if q.records.iter().any(|r| r.job.id != job.id && r.job.status.executing()) { return Ok(None) }
@@ -1183,10 +1183,22 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
         || Path::new(path).exists() || location.drive_id.is_some() {
         return Ok(None);
     }
-    // Keep explicit and automatic interface selection on the existing engine.
-    if !settings.network_bind.is_empty() || !model.settings.lock().network_bind.is_empty() {
+    // Auto with one usable adapter can stream directly, bound to the scheduler's IP.
+    let mode = model.settings.lock().network_bind.clone();
+    if mode == "auto" {
+        let adapters = crate::network::discover_adapters().unwrap_or_default();
+        if adapters.iter().filter(|a| a.eligible && !a.ipv4.is_empty()).count() != 1 {
+            return Ok(None);
+        }
+    } else if !mode.is_empty() {
         return Ok(None);
     }
+    let bind = if mode == "auto" {
+        match settings.network_bind.parse::<std::net::IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => return Ok(None),
+        }
+    } else { None };
     let item = DriveItem { remote: location.remote.clone(), id: id.clone() };
     item.validate()?;
     #[derive(Deserialize)]
@@ -1218,9 +1230,16 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
     // Separate streaming client: no 20-second total request timeout.
     static HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
-    let client = HTTP.get_or_init(|| reqwest::Client::builder().https_only(true)
+    let bound_client;
+    let client = if let Some(ip) = bind {
+        bound_client = reqwest::Client::builder().https_only(true)
+            .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(15)).local_address(ip).build()
+            .map_err(|_| "Could not initialize bound native download.")?;
+        &bound_client
+    } else { HTTP.get_or_init(|| reqwest::Client::builder().https_only(true)
         .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
-        .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")?;
+        .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")? };
     let token = DriveApi::token(model, &item, None).await?;
     let send = |token: &str| client.get(item.url(&[])).query(&[("alt","media"),("supportsAllDrives","true")]).bearer_auth(token);
     let mut response = match send(&token).send().await { Ok(r) => r, Err(_) => return Ok(None) };
@@ -1388,6 +1407,13 @@ fn execute(
     }
     if let Some(output) = parallel_folder(model, app, settings, job, &executable, &destination, &source_target, existing)? { return Ok(output); }
     if let Some(output) = parallel_download(model, app, settings, job, &executable, &destination, &source_target)? { return Ok(output); }
+    if !request.directory && request.source.remote().is_some() && matches!(&destination, Endpoint::Local { .. }) {
+        let mut q = model.queue.queue.lock();
+        if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+            log(&mut r.job, "Download engine: standard Rclone streaming".into());
+            publish(app, &r.job);
+        }
+    }
     if request.directory { let mut q=model.queue.queue.lock(); if let Some(r)=q.records.iter_mut().find(|r|r.job.id==job.id){log(&mut r.job,"Folder: standard Rclone fallback".into());publish(app,&r.job);} }
     let target = destination.target()?;
     let output_name = destination.name().to_owned();
