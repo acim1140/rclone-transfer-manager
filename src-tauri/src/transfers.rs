@@ -1243,28 +1243,34 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
         Err(_) => return Ok(None),
     };
     let meta: NativeMeta = drive_api::decode(response).await?;
+    let metadata_ms = start.elapsed().as_millis();
     if meta.trashed || meta.name != request.source.name() {
         return Err("Selected Drive file changed. Refresh the folder and select it again.".into());
     }
     let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
     let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
-    if total == 0 || (mode == "auto" && total >= 128 * 1024 * 1024) || !meta.capabilities.can_download
+    if total == 0 || !meta.capabilities.can_download
         || meta.mime_type.starts_with("application/vnd.google-apps.") {
         return Ok(None);
     }
     if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
     // Separate streaming client: no 20-second total request timeout.
     static HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
-    let bound_client;
+    static BOUND: std::sync::OnceLock<Mutex<HashMap<std::net::IpAddr, reqwest::Client>>> = std::sync::OnceLock::new();
     let client = if let Some(ip) = bind {
-        bound_client = reqwest::Client::builder().https_only(true)
-            .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(15)).local_address(ip).build()
-            .map_err(|_| "Could not initialize bound native download.")?;
-        &bound_client
+        let mut clients = BOUND.get_or_init(|| Mutex::new(HashMap::new())).lock();
+        if let Some(client) = clients.get(&ip) { client.clone() } else {
+            let client = reqwest::Client::builder().https_only(true)
+                .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(15)).local_address(ip).build()
+                .map_err(|_| "Could not initialize bound native download.")?;
+            if clients.len() >= 8 { clients.clear(); }
+            clients.insert(ip, client.clone());
+            client
+        }
     } else { HTTP.get_or_init(|| reqwest::Client::builder().https_only(true)
         .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
-        .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")? };
+        .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")?.clone() };
     let token = DriveApi::token(model, &item, None).await?;
     let send = |token: &str| client.get(item.url(&[])).query(&[("alt","media"),("supportsAllDrives","true")]).bearer_auth(token);
     let mut response = match send(&token).send().await { Ok(r) => r, Err(_) => return Ok(None) };
@@ -1294,7 +1300,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             r.job.status = Status::Running;
             r.job.progress.total_bytes = total;
             r.job.progress.total_transfers = 1;
-            log(&mut r.job, format!("Native download: response ready in {} ms", start.elapsed().as_millis()));
+            log(&mut r.job, format!("Fast Start V5.4: metadata {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
             publish(app, &r.job);
         }
         model.queue.persist(&mut q)?;
@@ -1338,6 +1344,8 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             last = Instant::now();
         }
     }
+    let body_ms = transfer_start.elapsed().as_millis();
+    let finalize_start = Instant::now();
     let actual = digest.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
     if received != total || !actual.eq_ignore_ascii_case(&hash) { return Err("Native download SHA-256 or length mismatch.".into()); }
     file.flush().map_err(|e| e.to_string())?;
@@ -1349,7 +1357,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
         r.job.progress.bytes = total;
         r.job.progress.transfers = 1;
-        log(&mut r.job, "Native download SHA-256 verified".into());
+        log(&mut r.job, format!("Fast Start V5.4: body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
         publish(app, &r.job);
     }
     Ok(Some(request.destination.name().to_owned()))
