@@ -128,6 +128,8 @@ pub struct Request {
     action: Action,
     directory: bool,
     conflict: Conflict,
+    #[serde(default, rename = "driveFileId", skip_serializing_if = "Option::is_none")]
+    drive_file_id: Option<String>,
 }
 
 impl Request {
@@ -1166,8 +1168,135 @@ fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: 
     Ok(Some(destination.name().to_owned()))
 }
 
+
+ // Experimental native path: new small binary files only. Other transfers retain Rclone.
+async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings, job: &Job) -> Result<Option<String>> {
+    use crate::drive_api::{self, DriveApi, DriveItem};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::time::Duration;
+    let request = &job.request;
+    let (Some(location), Endpoint::Local { path }, Some(id)) =
+        (request.source.remote(), &request.destination, &request.drive_file_id) else { return Ok(None) };
+    if request.directory || request.action != Action::Copy || settings.bandwidth_kib != 0
+        || !matches!(request.conflict, Conflict::Skip | Conflict::Fail)
+        || Path::new(path).exists() || location.drive_id.is_some() {
+        return Ok(None);
+    }
+    // Keep explicit and automatic interface selection on the existing engine.
+    if !settings.network_bind.is_empty() || !model.settings.lock().network_bind.is_empty() {
+        return Ok(None);
+    }
+    let item = DriveItem { remote: location.remote.clone(), id: id.clone() };
+    item.validate()?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NativeMeta {
+        name: String,
+        mime_type: String,
+        size: Option<String>,
+        sha256_checksum: Option<String>,
+        trashed: bool,
+        capabilities: drive_api::Capabilities,
+    }
+    let start = Instant::now();
+    let response = match drive_api::request(model, &item, reqwest::Method::GET, item.url(&[]),
+        &[("fields", "name,mimeType,size,sha256Checksum,trashed,capabilities(canDownload)")], None).await {
+        Ok(response) => response,
+        Err(_) => return Ok(None),
+    };
+    let meta: NativeMeta = drive_api::decode(response).await?;
+    if meta.trashed || meta.name != request.source.name() {
+        return Err("Selected Drive file changed. Refresh the folder and select it again.".into());
+    }
+    let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
+    let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
+    if total == 0 || total >= 128 * 1024 * 1024 || !meta.capabilities.can_download
+        || meta.mime_type.starts_with("application/vnd.google-apps.") {
+        return Ok(None);
+    }
+    if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+    // Separate streaming client: no 20-second total request timeout.
+    static HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
+    let client = HTTP.get_or_init(|| reqwest::Client::builder().https_only(true)
+        .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")?;
+    let token = DriveApi::token(model, &item, None).await?;
+    let send = |token: &str| client.get(item.url(&[])).query(&[("alt","media"),("supportsAllDrives","true")]).bearer_auth(token);
+    let mut response = match send(&token).send().await { Ok(r) => r, Err(_) => return Ok(None) };
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let token = DriveApi::token(model, &item, Some(&token)).await?;
+        response = match send(&token).send().await { Ok(r) => r, Err(_) => return Ok(None) };
+    }
+    if response.status() != reqwest::StatusCode::OK || response.content_length().is_some_and(|n| n != total) { return Ok(None); }
+    let dest = Path::new(path);
+    let parent = dest.parent().ok_or("Missing destination folder.")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "Could not create a temporary download name.")?;
+    let name = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let temp = parent.join(format!(".alirdrive-native-{name}.part"));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
+    let cleanup = Cleanup(temp);
+    // Declare file after cleanup so Windows closes the handle before cleanup on error.
+    let mut file = std::io::BufWriter::new(file);
+    {
+        let mut q = model.queue.queue.lock();
+        if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) { return Err("Transfer cancelled.".into()); }
+        if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+            r.job.resolved_destination = Some(request.destination.clone());
+            r.job.status = Status::Running;
+            r.job.progress.total_bytes = total;
+            r.job.progress.total_transfers = 1;
+            log(&mut r.job, format!("Native download: response ready in {} ms", start.elapsed().as_millis()));
+            publish(app, &r.job);
+        }
+        model.queue.persist(&mut q)?;
+    }
+    let mut digest = Sha256::new();
+    let mut received = 0u64;
+    let transfer_start = Instant::now();
+    let mut last = Instant::now();
+    loop {
+        if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+        let Some(chunk) = response.chunk().await.map_err(|_| drive_api::NETWORK)? else { break };
+        received = received.checked_add(chunk.len() as u64).ok_or("Invalid download length.")?;
+        if received > total { return Err("Drive returned unexpected download length.".into()); }
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        digest.update(&chunk);
+        if last.elapsed() >= Duration::from_millis(250) || received == total {
+            let speed = received as f64 / transfer_start.elapsed().as_secs_f64().max(0.001);
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                r.job.progress.bytes = received;
+                r.job.progress.speed = speed;
+                r.job.progress.eta = Some((total-received) as f64 / speed.max(1.0));
+                publish(app, &r.job);
+            }
+            last = Instant::now();
+        }
+    }
+    let actual = digest.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if received != total || !actual.eq_ignore_ascii_case(&hash) { return Err("Native download SHA-256 or length mismatch.".into()); }
+    file.flush().map_err(|e| e.to_string())?;
+    file.get_ref().sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    let mut q = model.queue.queue.lock();
+    if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+    std::fs::hard_link(&cleanup.0, dest).map_err(|e| format!("Cannot safely publish download: {e}"))?;
+    if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+        r.job.progress.bytes = total;
+        r.job.progress.transfers = 1;
+        log(&mut r.job, "Native download SHA-256 verified".into());
+        publish(app, &r.job);
+    }
+    Ok(Some(request.destination.name().to_owned()))
+}
+
 fn execute(
-    model: &AppState,
+    model: &Arc<AppState>,
     app: &AppHandle,
     settings: &Settings,
     job: &Job,
@@ -1177,6 +1306,9 @@ fn execute(
     let request = &job.request;
     if cancelled(model, job.id) {
         return Err("Transfer cancelled.".into());
+    }
+    if let Some(output) = tauri::async_runtime::block_on(native_download(model, app, settings, job))? {
+        return Ok(output);
     }
     let (executable, _) = engine.resolve(settings)?;
     if let Endpoint::Local { path } = &request.source {
