@@ -128,6 +128,8 @@ pub struct Request {
     action: Action,
     directory: bool,
     conflict: Conflict,
+    #[serde(default, rename = "driveFileId", skip_serializing_if = "Option::is_none")]
+    drive_file_id: Option<String>,
 }
 
 impl Request {
@@ -657,8 +659,8 @@ fn cancelled(model: &AppState, id: u64) -> bool {
 
 
 // Conservative parallel download: only new, uniquely named Drive binary files.
-fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
-    job: &Job, executable: &Path, destination: &Endpoint, source_target: &str) -> Result<Option<String>> {
+fn parallel_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings,
+    job: &Job, _executable: &Path, destination: &Endpoint, source_target: &str) -> Result<Option<String>> {
     use std::io::{Read, Write, Seek, SeekFrom};
     use sha2::{Digest, Sha256};
     use std::collections::VecDeque;
@@ -668,7 +670,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
     if model.settings.lock().network_bind != "auto" { return Ok(None) }
     if files::location_remote(&model.engine, settings, location, false)?.kind != "drive" { return Ok(None) }
     let adapters = crate::network::discover_adapters().unwrap_or_default();
-    if !adapters.iter().any(|a| a.eligible && !a.ipv4.is_empty()) { return Ok(None) }
+    if adapters.iter().filter(|a| a.eligible && !a.ipv4.is_empty()).count() < 1 { return Ok(None) }
     {
         let q = model.queue.queue.lock();
         if q.records.iter().any(|r| r.job.id != job.id && r.job.status.executing()) { return Ok(None) }
@@ -681,6 +683,9 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
     let Some(hash) = meta.hashes.iter().find(|(k,v)| k.eq_ignore_ascii_case("sha256") && v.len()==64).map(|(_,v)| v.to_lowercase()) else { return Ok(None) };
     if meta.size < 128*1024*1024 || meta.id.is_empty() { return Ok(None) }
     let total = meta.size as u64;
+    let item = crate::drive_api::DriveItem { remote: location.remote.clone(), id: meta.id.clone() };
+    if tauri::async_runtime::block_on(crate::drive_api::DriveApi::token(model, &item, None)).is_err() { return Ok(None); }
+    let url = item.url(&[]);
     let dest = Path::new(path);
     let parent = dest.parent().ok_or("Missing destination folder")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -720,7 +725,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
         if let Some(r) = q.records.iter_mut().find(|r| r.job.id==job.id) {
             r.job.resolved_destination=Some(destination.clone()); r.job.status=Status::Running;
             r.job.checkpoint = Some(temp.clone());
-            log(&mut r.job,"Parallel V3B: persistent range recovery".into()); publish(app,&r.job);
+            log(&mut r.job,"Parallel V5.3: HTTP segmented checkpoint recovery".into()); publish(app,&r.job);
         }
         model.queue.persist(&mut q)?;
     }
@@ -746,7 +751,14 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
         }
     }
     let started = Instant::now();
+    let boost = std::env::var("ALIRDRIVE_NETWORK_BOOST").as_deref() == Ok("1");
+    let mut single_slots = 2usize;
+    let mut previous_rate = 0.0f64;
+    let mut previous_slots = 2usize;
+    let mut probing = true;
     let mut stalled_rounds = 0u32;
+    let live = Mutex::new(HashMap::<u64,u64>::new());
+    let last_update = Mutex::new(Instant::now());
     while pending.lock().2 < total {
         if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
         let before = pending.lock().2;
@@ -767,16 +779,38 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
             thread::sleep(std::time::Duration::from_secs(2));
             continue;
         }
+        let token = tauri::async_runtime::block_on(crate::drive_api::DriveApi::token(model, &item, None))?;
+        let adaptive = boost && current_links.len() == 1;
+        let round_start = Instant::now();
+        let round_slots = if adaptive { single_slots } else if current_links.len() == 1 { 4 } else { 2 };
+        if adaptive {
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                log(&mut r.job, format!("Network Boost V6.2: HTTP/1.1, {round_slots} streams")); publish(app, &r.job);
+            }
+        }
         let result: Result<()> = thread::scope(|scope| {
         let mut workers = Vec::new();
-        for ip in current_links.iter().take(4) {
+        let slots = round_slots;
+        for ip in current_links.iter().take(4).flat_map(|ip| std::iter::repeat_n(ip, slots)) {
+            let token = &token;
+            let url = &url;
+            let live = &live;
+            let last_update = &last_update;
             let pending = &pending;
             let assembled = &assembled;
             let temp = &temp;
             workers.push(scope.spawn(move || -> Result<()> {
                 let mut out = std::fs::OpenOptions::new().write(true).open(assembled).map_err(|e|e.to_string())?;
-                let mut buf = vec![0u8;256*1024];
-                for _ in 0..2 {
+                let address = ip.parse::<std::net::IpAddr>().map_err(|_| "Invalid adapter address")?;
+                let client = reqwest::Client::builder().https_only(true).http1_only().tcp_nodelay(true)
+                    .redirect(reqwest::redirect::Policy::none()).local_address(address)
+                    .connect_timeout(std::time::Duration::from_secs(8))
+                    .read_timeout(std::time::Duration::from_secs(15))
+                    .build().map_err(|_| "Cannot initialize range client")?;
+                let mut completed = 0usize;
+                loop {
+                    if adaptive && completed >= 1 { return Ok(()); }
                     if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
                     let task = {
                         let mut p = pending.lock();
@@ -786,32 +820,41 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                     let Some((offset,count)) = task else { thread::sleep(std::time::Duration::from_millis(100)); continue; };
                     let attempt = (|| -> Result<()> {
                         out.seek(SeekFrom::Start(offset)).map_err(|e|e.to_string())?;
-                        let mut cmd = model.engine.command(executable,settings);
-                        cmd.args(["cat","--bind",ip,"--retries","1","--low-level-retries","1","--contimeout","10s","--timeout","30s","--offset",&offset.to_string(),"--count",&count.to_string(),"--",source_target]);
-                        let (child,mut stdout,stderr) = {
-                            let mut q = model.queue.queue.lock();
-                            if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) { return Err("Transfer cancelled.".into()); }
-                            let p = model.engine.spawn(cmd)?;
-                            q.children.entry(job.id).or_default().push(p.0.clone()); p
-                        };
-                        let drain = thread::spawn(move || io::copy(&mut BufReader::new(stderr), &mut io::sink()));
-                        let copied = (|| -> Result<()> {
-                            let mut n = 0u64;
-                            loop {
-                                let got = stdout.read(&mut buf).map_err(|e|e.to_string())?;
-                                if got == 0 { break; }
-                                n += got as u64;
-                                if n > count || cancelled(model,job.id) { return Err("Invalid or cancelled range".into()); }
-                                out.write_all(&buf[..got]).map_err(|e|e.to_string())?;
+                        tauri::async_runtime::block_on(async {
+                            let end = offset + count - 1;
+                            let expected = format!("bytes {offset}-{end}/{total}");
+                            let mut response = client.get(url.clone())
+                                .query(&[("alt","media"),("supportsAllDrives","true")])
+                                .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+                                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                                .bearer_auth(token.as_ref()).send().await.map_err(|_| crate::drive_api::NETWORK)?;
+                            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                                || response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v|v.to_str().ok()) != Some(expected.as_str()) {
+                                return Err("Unexpected HTTP range response".into());
                             }
-                            if n != count { return Err("Incorrect range length".into()); } Ok(())
-                        })();
-                        if copied.is_err() { engine::terminate(&child); }
-                        drop(stdout);
-                        let status = model.engine.wait(&child,None); let _ = drain.join();
-                        { let mut q = model.queue.queue.lock(); if let Some(children) = q.children.get_mut(&job.id) { children.retain(|c| !Arc::ptr_eq(c,&child)); } }
-                        copied?;
-                        if !status?.success() { return Err("Range worker failed".into()); }
+                            let mut n = 0u64;
+                            while let Some(bytes) = response.chunk().await.map_err(|_| crate::drive_api::NETWORK)? {
+                                if cancelled(model,job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+                                n += bytes.len() as u64;
+                                if n > count { return Err("Incorrect range length".into()); }
+                                out.write_all(&bytes).map_err(|e|e.to_string())?;
+                                live.lock().insert(offset,n);
+                                let mut last = last_update.lock();
+                                if last.elapsed().as_millis() >= 250 {
+                                    let committed = pending.lock().2;
+                                    let bytes = (committed + live.lock().values().sum::<u64>()).min(total);
+                                    let mut q = model.queue.queue.lock();
+                                    if let Some(r) = q.records.iter_mut().find(|r|r.job.id==job.id) {
+                                        r.job.progress.bytes=bytes; r.job.progress.total_bytes=total;
+                                        r.job.progress.speed=bytes.saturating_sub(recovered) as f64/started.elapsed().as_secs_f64().max(0.001);
+                                        publish(app,&r.job);
+                                    }
+                                    *last = Instant::now();
+                                }
+                            }
+                            if n != count { return Err("Incorrect range length".into()); }
+                            Ok::<(),String>(())
+                        })?;
                         out.sync_data().map_err(|e|e.to_string())?;
                         let marker = temp.join(format!("range-{offset}.done"));
                         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker).map_err(|e|e.to_string())?;
@@ -821,6 +864,7 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                         Ok(())
                     })();
                     let mut p = pending.lock(); p.1 -= 1;
+                    live.lock().remove(&offset);
                     if let Err(error) = attempt {
                         p.0.push_front((offset,count));
                         let mut q = model.queue.queue.lock();
@@ -830,7 +874,8 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                         return Err(error);
                     }
                     p.2 += count;
-                    let bytes = p.2;
+                    completed += 1;
+                    let bytes = (p.2 + live.lock().values().sum::<u64>()).min(total);
                     let mut q = model.queue.queue.lock();
                     if let Some(r) = q.records.iter_mut().find(|r|r.job.id==job.id) {
                         r.job.progress.bytes=bytes; r.job.progress.total_bytes=total;
@@ -838,13 +883,24 @@ fn parallel_download(model: &AppState, app: &AppHandle, settings: &Settings,
                         publish(app,&r.job);
                     }
                 }
-                Ok(())
             }));
         }
         for worker in workers { let _ = worker.join().map_err(|_| "Range worker panicked".to_string())?; }
         Ok(())
     });
         result?;
+        let delta = pending.lock().2.saturating_sub(before);
+        if adaptive && delta >= (round_slots as u64) * chunk && probing {
+            let rate = delta as f64 / round_start.elapsed().as_secs_f64().max(0.001);
+            if previous_rate == 0.0 {
+                previous_rate = rate;
+                previous_slots = single_slots;
+                single_slots = 4;
+            } else {
+                if rate < previous_rate * 1.10 { single_slots = previous_slots; }
+                probing = false;
+            }
+        }
         if pending.lock().2 == before {
             stalled_rounds += 1;
             if stalled_rounds >= 12 { return Err("No network progress after 12 recovery rounds".into()); }
@@ -953,7 +1009,7 @@ pub(crate) fn clean_stale_worker_lists(_data_dir: &Path) -> usize { 0 }
 
 // V3C.2: conservative folder copies, with disjoint file lists per adapter.
 #[allow(clippy::too_many_arguments)]
-fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: &Job,
+fn parallel_folder(model: &Arc<AppState>, app: &AppHandle, settings: &Settings, job: &Job,
     executable: &Path, destination: &Endpoint, source_target: &str, existing: Option<bool>) -> Result<Option<String>> {
     let req = &job.request;
     if !req.directory || req.conflict != Conflict::Skip || req.action != Action::Copy || settings.bandwidth_kib != 0
@@ -1166,8 +1222,217 @@ fn parallel_folder(model: &AppState, app: &AppHandle, settings: &Settings, job: 
     Ok(Some(destination.name().to_owned()))
 }
 
+
+// Experimental native path: new binary files on system-default networking.
+async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Settings, job: &Job) -> Result<Option<String>> {
+    use crate::drive_api::{self, DriveApi, DriveItem};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::time::Duration;
+    let request = &job.request;
+    let (Some(location), Endpoint::Local { path }, Some(id)) =
+        (request.source.remote(), &request.destination, &request.drive_file_id) else { return Ok(None) };
+    if request.directory || request.action != Action::Copy || settings.bandwidth_kib != 0
+        || !matches!(request.conflict, Conflict::Skip | Conflict::Fail)
+        || Path::new(path).exists() || location.drive_id.is_some() {
+        return Ok(None);
+    }
+    // Auto with one usable adapter can stream directly, bound to the scheduler's IP.
+    let mode = model.settings.lock().network_bind.clone();
+    if mode == "auto" {
+        let adapters = crate::network::discover_adapters().unwrap_or_default();
+        if adapters.iter().filter(|a| a.eligible && !a.ipv4.is_empty()).count() != 1 {
+            return Ok(None);
+        }
+    } else if !mode.is_empty() {
+        return Ok(None);
+    }
+    let bind = if mode == "auto" {
+        match settings.network_bind.parse::<std::net::IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => return Ok(None),
+        }
+    } else { None };
+    let item = DriveItem { remote: location.remote.clone(), id: id.clone() };
+    item.validate()?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NativeMeta {
+        name: String,
+        mime_type: String,
+        size: Option<String>,
+        sha256_checksum: Option<String>,
+        trashed: bool,
+        capabilities: drive_api::Capabilities,
+    }
+    let start = Instant::now();
+    let h2 = std::env::var("ALIRDRIVE_HTTP_MODE").as_deref() == Ok("h2");
+    let configure = |builder: reqwest::ClientBuilder| if h2 { builder.http2_adaptive_window(true) } else { builder.http1_only() };
+    // Separate streaming client: no 20-second total request timeout.
+    static HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
+    static BOUND: std::sync::OnceLock<Mutex<HashMap<std::net::IpAddr, reqwest::Client>>> = std::sync::OnceLock::new();
+    let client = if let Some(ip) = bind {
+        let mut clients = BOUND.get_or_init(|| Mutex::new(HashMap::new())).lock();
+        if let Some(client) = clients.get(&ip) { client.clone() } else {
+            let client = configure(reqwest::Client::builder()).https_only(true)
+                .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(15)).local_address(ip).build()
+                .map_err(|_| "Could not initialize bound native download.")?;
+            if clients.len() >= 8 { clients.clear(); }
+            clients.insert(ip, client.clone());
+            client
+        }
+    } else { HTTP.get_or_init(|| configure(reqwest::Client::builder()).https_only(true)
+        .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")?.clone() };
+    let token = match DriveApi::token(model, &item, None).await { Ok(t) => t, Err(_) => return Ok(None) };
+    let token_ms = start.elapsed().as_millis();
+    let send_meta = |credential: &str| client.get(item.url(&[]))
+        .query(&[("fields","name,mimeType,size,sha256Checksum,trashed,capabilities(canDownload)"),("supportsAllDrives","true")])
+        .timeout(Duration::from_secs(20)).bearer_auth(credential);
+    let send = |credential: &str| client.get(item.url(&[]))
+        .query(&[("alt","media"),("supportsAllDrives","true")]).bearer_auth(credential);
+    // Both requests belong to the explicitly requested download. Do not write
+    // media until fresh metadata and permissions have been validated.
+    let (metadata, media) = tokio::join!(send_meta(&token).send(), send(&token).send());
+    let (mut metadata, mut response) = match (metadata, media) {
+        (Ok(m), Ok(r)) => (m,r), _ => return Ok(None),
+    };
+    if metadata.status() == reqwest::StatusCode::UNAUTHORIZED || response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        drop(metadata); drop(response);
+        let refreshed = DriveApi::token(model, &item, Some(&token)).await?;
+        let (m,r) = tokio::join!(send_meta(&refreshed).send(), send(&refreshed).send());
+        (metadata,response) = match (m,r) { (Ok(m),Ok(r)) => (m,r), _ => return Ok(None) };
+    }
+    let metadata = match drive_api::checked(metadata) { Ok(m) => m, Err(_) => return Ok(None) };
+    let metadata_ms = start.elapsed().as_millis();
+    let meta: NativeMeta = drive_api::decode(metadata).await?;
+    if meta.trashed || meta.name != request.source.name() {
+        return Err("Selected Drive file changed. Refresh the folder and select it again.".into());
+    }
+    let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
+    let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
+    if mode == "auto" && total >= 128 * 1024 * 1024 && std::env::var("ALIRDRIVE_NETWORK_BOOST").as_deref() == Ok("1") { return Ok(None); }
+    if total == 0 || !meta.capabilities.can_download
+        || meta.mime_type.starts_with("application/vnd.google-apps.") {
+        return Ok(None);
+    }
+    if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+    if response.status() != reqwest::StatusCode::OK || response.content_length().is_some_and(|n| n != total) { return Ok(None); }
+    let protocol = format!("{:?}", response.version());
+    let dest = Path::new(path);
+    let parent = dest.parent().ok_or("Missing destination folder.")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "Could not create a temporary download name.")?;
+    let name = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let temp = parent.join(format!(".alirdrive-native-{name}.part"));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
+    let cleanup = Cleanup(temp);
+    // Declare file after cleanup so Windows closes the handle before cleanup on error.
+    let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
+    {
+        let mut q = model.queue.queue.lock();
+        if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) { return Err("Transfer cancelled.".into()); }
+        if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+            r.job.resolved_destination = Some(request.destination.clone());
+            r.job.status = Status::Running;
+            r.job.progress.total_bytes = total;
+            r.job.progress.total_transfers = 1;
+            log(&mut r.job, format!("Performance V6.4: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
+            publish(app, &r.job);
+        }
+        model.queue.persist(&mut q)?;
+    }
+    let mut digest = Sha256::new();
+    let mut received = 0u64;
+    let transfer_start = Instant::now();
+    let mut last = Instant::now();
+    let mut sample_bytes = 0u64;
+    let mut smoothed_speed = 0.0f64;
+    let mut peak_speed = 0.0f64;
+    let mut network_time = Duration::ZERO;
+    let mut write_time = Duration::ZERO;
+    let mut hash_time = Duration::ZERO;
+    let mut ui_time = Duration::ZERO;
+    let mut chunks = 0u64;
+    let mut cancel_tick = tokio::time::interval(Duration::from_millis(100));
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let wait_start = Instant::now();
+        let chunk = {
+            let next = response.chunk();
+            tokio::pin!(next);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_tick.tick() => {
+                        if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+                    }
+                    result = &mut next => break result.map_err(|_| drive_api::NETWORK)?,
+                }
+            }
+        };
+        network_time += wait_start.elapsed();
+        let Some(chunk) = chunk else { break };
+        chunks += 1;
+        if received == 0 {
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                log(&mut r.job, format!("Native download: first bytes in {} ms", start.elapsed().as_millis()));
+                publish(app, &r.job);
+            }
+        }
+        received = received.checked_add(chunk.len() as u64).ok_or("Invalid download length.")?;
+        if received > total { return Err("Drive returned unexpected download length.".into()); }
+        let phase = Instant::now();
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        write_time += phase.elapsed();
+        let phase = Instant::now();
+        digest.update(&chunk);
+        hash_time += phase.elapsed();
+        if last.elapsed() >= Duration::from_millis(500) || received == total {
+            let ui_start = Instant::now();
+            let instantaneous = received.saturating_sub(sample_bytes) as f64 / last.elapsed().as_secs_f64().max(0.001);
+            if last.elapsed() >= Duration::from_millis(500) { peak_speed = peak_speed.max(instantaneous); }
+            smoothed_speed = if smoothed_speed == 0.0 { instantaneous } else { 0.35 * instantaneous + 0.65 * smoothed_speed };
+            let speed = smoothed_speed;
+            sample_bytes = received;
+            let mut q = model.queue.queue.lock();
+            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+                r.job.progress.bytes = received;
+                r.job.progress.speed = speed;
+                r.job.progress.eta = Some((total-received) as f64 / speed.max(1.0));
+                publish(app, &r.job);
+            }
+            ui_time += ui_start.elapsed();
+            last = Instant::now();
+        }
+    }
+    let body_ms = transfer_start.elapsed().as_millis();
+    let finalize_start = Instant::now();
+    let actual = digest.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if received != total || !actual.eq_ignore_ascii_case(&hash) { return Err("Native download SHA-256 or length mismatch.".into()); }
+    file.flush().map_err(|e| e.to_string())?;
+    file.get_ref().sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    let mut q = model.queue.queue.lock();
+    if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+    std::fs::hard_link(&cleanup.0, dest).map_err(|e| format!("Cannot safely publish download: {e}"))?;
+    if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+        r.job.progress.bytes = total;
+        r.job.progress.transfers = 1;
+        log(&mut r.job, format!("Performance V6.4: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
+        log(&mut r.job, format!("Native diagnostics V6.4: network wait {} ms; disk writes {} ms; SHA-256 {} ms; UI {} ms; chunks {chunks}; peak {:.2} MiB/s; average {:.2} MiB/s", network_time.as_millis(), write_time.as_millis(), hash_time.as_millis(), ui_time.as_millis(), peak_speed / 1048576.0, received as f64 / transfer_start.elapsed().as_secs_f64().max(0.001) / 1048576.0));
+        publish(app, &r.job);
+    }
+    Ok(Some(request.destination.name().to_owned()))
+}
+
 fn execute(
-    model: &AppState,
+    model: &Arc<AppState>,
     app: &AppHandle,
     settings: &Settings,
     job: &Job,
@@ -1175,22 +1440,13 @@ fn execute(
 ) -> Result<String> {
     let engine = &model.engine;
     let request = &job.request;
-    let started = std::time::Instant::now();
-    let download = request.source.remote().is_some() && matches!(&request.destination, Endpoint::Local { .. });
-    let stage = |message: &str| {
-        if download {
-            let mut q = model.queue.queue.lock();
-            if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
-                log(&mut r.job, format!("Download preparation: {message} ({} ms elapsed)", started.elapsed().as_millis()));
-                publish(app, &r.job);
-            }
-        }
-    };
     if cancelled(model, job.id) {
         return Err("Transfer cancelled.".into());
     }
+    if let Some(output) = tauri::async_runtime::block_on(native_download(model, app, settings, job))? {
+        return Ok(output);
+    }
     let (executable, _) = engine.resolve(settings)?;
-    stage("engine resolved");
     if let Endpoint::Local { path } = &request.source {
         let meta = Path::new(path)
             .metadata()
@@ -1200,7 +1456,6 @@ fn execute(
         }
     }
     let source_target = request.source.target()?;
-    let mut source_size = None;
     if request.source.remote().is_some() {
         let source_item = engine
             .stat(settings, &executable, &source_target)?
@@ -1208,9 +1463,7 @@ fn execute(
         if source_item.is_dir != request.directory {
             return Err("The source changed type. Refresh the folder and select it again.".into());
         }
-        source_size = Some(source_item.size);
     }
-    stage("source validated");
     if cancelled(model, job.id) {
         return Err("Transfer cancelled.".into());
     }
@@ -1254,12 +1507,13 @@ fn execute(
         }
     }
     if let Some(output) = parallel_folder(model, app, settings, job, &executable, &destination, &source_target, existing)? { return Ok(output); }
-    stage("destination validated");
-    // Reuse the source stat to bypass expensive parallel probes for small files.
-    if !download || request.directory || source_size.is_none_or(|size| size <= 0 || size >= 128 * 1024 * 1024) {
-        if let Some(output) = parallel_download(model, app, settings, job, &executable, &destination, &source_target)? { return Ok(output); }
-    } else {
-        stage("fast path: below parallel threshold");
+    if let Some(output) = parallel_download(model, app, settings, job, &executable, &destination, &source_target)? { return Ok(output); }
+    if !request.directory && request.source.remote().is_some() && matches!(&destination, Endpoint::Local { .. }) {
+        let mut q = model.queue.queue.lock();
+        if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
+            log(&mut r.job, "Download engine: standard Rclone streaming".into());
+            publish(app, &r.job);
+        }
     }
     if request.directory { let mut q=model.queue.queue.lock(); if let Some(r)=q.records.iter_mut().find(|r|r.job.id==job.id){log(&mut r.job,"Folder: standard Rclone fallback".into());publish(app,&r.job);} }
     let target = destination.target()?;
@@ -1322,7 +1576,6 @@ fn execute(
         }
     }
     command.args(["--", &source_target, &target]);
-    stage("starting Rclone transfer");
     let (child, stdout, stderr) = {
         let mut queue = model.queue.queue.lock();
         if queue.cancelling.contains(&job.id) || queue.pausing.contains(&job.id) {
@@ -1340,8 +1593,6 @@ fn execute(
         }
         output
     };
-    stage("Rclone started");
-    let mut first_bytes = false;
     let drain = thread::spawn(move || io::copy(&mut BufReader::new(stdout), &mut io::sink()));
     for line in BufReader::new(stderr)
         .lines()
@@ -1355,10 +1606,6 @@ fn execute(
             continue;
         };
         if let Some(mut stats) = entry.stats {
-            if download && !first_bytes && stats.bytes > 0 {
-                first_bytes = true;
-                log(&mut record.job, format!("Download: first reported bytes ({} ms elapsed)", started.elapsed().as_millis()));
-            }
             if let Some(files) = &mut stats.transferring {
                 for file in files.iter_mut() {
                     file.name = engine::sanitize(&file.name);
