@@ -309,7 +309,7 @@ export const FileBrowser = memo(function FileBrowser({ account, remotes, account
       await queue(items.map(item => ({
         source: remoteEndpoint(locationFor(item)), destination: localEndpoint(localJoin(directory, item.Name)),
         directory: item.IsDir, action: "copy", conflict,
-        driveFileId: !item.IsDir && item.Size > 0 && item.Size < 128 * 1024 * 1024 ? item.ID || undefined : undefined,
+        driveFileId: !item.IsDir && item.Size > 0 ? item.ID || undefined : undefined,
       })));
     } catch (e) { notify(errorText(e), true); }
   }
