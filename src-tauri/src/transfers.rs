@@ -1237,23 +1237,6 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
         capabilities: drive_api::Capabilities,
     }
     let start = Instant::now();
-    let response = match drive_api::request(model, &item, reqwest::Method::GET, item.url(&[]),
-        &[("fields", "name,mimeType,size,sha256Checksum,trashed,capabilities(canDownload)")], None).await {
-        Ok(response) => response,
-        Err(_) => return Ok(None),
-    };
-    let meta: NativeMeta = drive_api::decode(response).await?;
-    let metadata_ms = start.elapsed().as_millis();
-    if meta.trashed || meta.name != request.source.name() {
-        return Err("Selected Drive file changed. Refresh the folder and select it again.".into());
-    }
-    let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
-    let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
-    if total == 0 || !meta.capabilities.can_download
-        || meta.mime_type.starts_with("application/vnd.google-apps.") {
-        return Ok(None);
-    }
-    if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
     // Separate streaming client: no 20-second total request timeout.
     static HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
     static BOUND: std::sync::OnceLock<Mutex<HashMap<std::net::IpAddr, reqwest::Client>>> = std::sync::OnceLock::new();
@@ -1271,13 +1254,38 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     } else { HTTP.get_or_init(|| reqwest::Client::builder().https_only(true)
         .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")?.clone() };
-    let token = DriveApi::token(model, &item, None).await?;
-    let send = |token: &str| client.get(item.url(&[])).query(&[("alt","media"),("supportsAllDrives","true")]).bearer_auth(token);
-    let mut response = match send(&token).send().await { Ok(r) => r, Err(_) => return Ok(None) };
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        let token = DriveApi::token(model, &item, Some(&token)).await?;
-        response = match send(&token).send().await { Ok(r) => r, Err(_) => return Ok(None) };
+    let token = match DriveApi::token(model, &item, None).await { Ok(t) => t, Err(_) => return Ok(None) };
+    let token_ms = start.elapsed().as_millis();
+    let send_meta = |credential: &str| client.get(item.url(&[]))
+        .query(&[("fields","name,mimeType,size,sha256Checksum,trashed,capabilities(canDownload)"),("supportsAllDrives","true")])
+        .timeout(Duration::from_secs(20)).bearer_auth(credential);
+    let send = |credential: &str| client.get(item.url(&[]))
+        .query(&[("alt","media"),("supportsAllDrives","true")]).bearer_auth(credential);
+    // Both requests belong to the explicitly requested download. Do not write
+    // media until fresh metadata and permissions have been validated.
+    let (metadata, media) = tokio::join!(send_meta(&token).send(), send(&token).send());
+    let (mut metadata, mut response) = match (metadata, media) {
+        (Ok(m), Ok(r)) => (m,r), _ => return Ok(None),
+    };
+    if metadata.status() == reqwest::StatusCode::UNAUTHORIZED || response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        drop(metadata); drop(response);
+        let refreshed = DriveApi::token(model, &item, Some(&token)).await?;
+        let (m,r) = tokio::join!(send_meta(&refreshed).send(), send(&refreshed).send());
+        (metadata,response) = match (m,r) { (Ok(m),Ok(r)) => (m,r), _ => return Ok(None) };
     }
+    let metadata = match drive_api::checked(metadata) { Ok(m) => m, Err(_) => return Ok(None) };
+    let metadata_ms = start.elapsed().as_millis();
+    let meta: NativeMeta = drive_api::decode(metadata).await?;
+    if meta.trashed || meta.name != request.source.name() {
+        return Err("Selected Drive file changed. Refresh the folder and select it again.".into());
+    }
+    let Some(total) = meta.size.and_then(|s| s.parse::<u64>().ok()) else { return Ok(None) };
+    let Some(hash) = meta.sha256_checksum.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else { return Ok(None) };
+    if total == 0 || !meta.capabilities.can_download
+        || meta.mime_type.starts_with("application/vnd.google-apps.") {
+        return Ok(None);
+    }
+    if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
     if response.status() != reqwest::StatusCode::OK || response.content_length().is_some_and(|n| n != total) { return Ok(None); }
     let dest = Path::new(path);
     let parent = dest.parent().ok_or("Missing destination folder.")?;
@@ -1291,7 +1299,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
     let cleanup = Cleanup(temp);
     // Declare file after cleanup so Windows closes the handle before cleanup on error.
-    let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut file = std::io::BufWriter::with_capacity(1024 * 1024, file);
     {
         let mut q = model.queue.queue.lock();
         if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) { return Err("Transfer cancelled.".into()); }
@@ -1300,7 +1308,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             r.job.status = Status::Running;
             r.job.progress.total_bytes = total;
             r.job.progress.total_transfers = 1;
-            log(&mut r.job, format!("Fast Start V5.4: metadata {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
+            log(&mut r.job, format!("Fast Start V5.5: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
             publish(app, &r.job);
         }
         model.queue.persist(&mut q)?;
@@ -1357,7 +1365,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
         r.job.progress.bytes = total;
         r.job.progress.transfers = 1;
-        log(&mut r.job, format!("Fast Start V5.4: body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
+        log(&mut r.job, format!("Fast Start V5.5: body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
         publish(app, &r.job);
     }
     Ok(Some(request.destination.name().to_owned()))
