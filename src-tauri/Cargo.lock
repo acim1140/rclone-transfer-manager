@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "alirdrive"
-version = "0.4.0-rc.2"
+version = "0.4.0-rc.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
