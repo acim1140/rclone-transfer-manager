@@ -1237,13 +1237,15 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
         capabilities: drive_api::Capabilities,
     }
     let start = Instant::now();
+    let h2 = std::env::var("ALIRDRIVE_HTTP_MODE").as_deref() == Ok("h2");
+    let configure = |builder: reqwest::ClientBuilder| if h2 { builder.http2_adaptive_window(true) } else { builder.http1_only() };
     // Separate streaming client: no 20-second total request timeout.
     static HTTP: std::sync::OnceLock<std::result::Result<reqwest::Client, reqwest::Error>> = std::sync::OnceLock::new();
     static BOUND: std::sync::OnceLock<Mutex<HashMap<std::net::IpAddr, reqwest::Client>>> = std::sync::OnceLock::new();
     let client = if let Some(ip) = bind {
         let mut clients = BOUND.get_or_init(|| Mutex::new(HashMap::new())).lock();
         if let Some(client) = clients.get(&ip) { client.clone() } else {
-            let client = reqwest::Client::builder().https_only(true).http2_adaptive_window(true).tcp_nodelay(true)
+            let client = configure(reqwest::Client::builder()).https_only(true)
                 .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
                 .read_timeout(Duration::from_secs(15)).local_address(ip).build()
                 .map_err(|_| "Could not initialize bound native download.")?;
@@ -1251,7 +1253,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             clients.insert(ip, client.clone());
             client
         }
-    } else { HTTP.get_or_init(|| reqwest::Client::builder().https_only(true).http2_adaptive_window(true).tcp_nodelay(true)
+    } else { HTTP.get_or_init(|| configure(reqwest::Client::builder()).https_only(true)
         .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(15)).build()).as_ref().map_err(|_| "Could not initialize native download.")?.clone() };
     let token = match DriveApi::token(model, &item, None).await { Ok(t) => t, Err(_) => return Ok(None) };
@@ -1287,6 +1289,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     }
     if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
     if response.status() != reqwest::StatusCode::OK || response.content_length().is_some_and(|n| n != total) { return Ok(None); }
+    let protocol = format!("{:?}", response.version());
     let dest = Path::new(path);
     let parent = dest.parent().ok_or("Missing destination folder.")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1308,30 +1311,17 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             r.job.status = Status::Running;
             r.job.progress.total_bytes = total;
             r.job.progress.total_transfers = 1;
-            log(&mut r.job, format!("Performance V6: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
+            log(&mut r.job, format!("Performance V6.1: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
             publish(app, &r.job);
         }
         model.queue.persist(&mut q)?;
     }
-    let protocol = format!("{:?}", response.version());
-    // Bound queued slices to 4 MiB; slices may retain their original HTTP buffers.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(16);
-    let writer = tokio::task::spawn_blocking(move || -> Result<(u64,String)> {
-        let mut digest = Sha256::new();
-        let mut written = 0u64;
-        while let Some(chunk) = rx.blocking_recv() {
-            file.write_all(&chunk).map_err(|e| e.to_string())?;
-            digest.update(&chunk);
-            written += chunk.len() as u64;
-        }
-        file.flush().map_err(|e| e.to_string())?;
-        file.get_ref().sync_all().map_err(|e| e.to_string())?;
-        Ok((written, digest.finalize().iter().map(|b| format!("{b:02x}")).collect()))
-    });
+    let mut digest = Sha256::new();
     let mut received = 0u64;
     let transfer_start = Instant::now();
     let mut last = Instant::now();
-    let transfer_result: Result<()> = async {
+    let mut sample_bytes = 0u64;
+    let mut smoothed_speed = 0.0f64;
     loop {
         if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
         let chunk = tokio::select! {
@@ -1353,12 +1343,13 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
         }
         received = received.checked_add(chunk.len() as u64).ok_or("Invalid download length.")?;
         if received > total { return Err("Drive returned unexpected download length.".into()); }
-        for offset in (0..chunk.len()).step_by(256 * 1024) {
-            tx.send(chunk.slice(offset..(offset + 256 * 1024).min(chunk.len()))).await
-                .map_err(|_| "Download writer stopped")?;
-        }
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        digest.update(&chunk);
         if last.elapsed() >= Duration::from_millis(250) || received == total {
-            let speed = received as f64 / transfer_start.elapsed().as_secs_f64().max(0.001);
+            let instantaneous = received.saturating_sub(sample_bytes) as f64 / last.elapsed().as_secs_f64().max(0.001);
+            smoothed_speed = if smoothed_speed == 0.0 { instantaneous } else { 0.35 * instantaneous + 0.65 * smoothed_speed };
+            let speed = smoothed_speed;
+            sample_bytes = received;
             let mut q = model.queue.queue.lock();
             if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
                 r.job.progress.bytes = received;
@@ -1369,22 +1360,20 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             last = Instant::now();
         }
     }
-    Ok(())
-    }.await;
     let body_ms = transfer_start.elapsed().as_millis();
     let finalize_start = Instant::now();
-    drop(tx);
-    let writer_result = writer.await.map_err(|_| "Download writer failed")?;
-    transfer_result?;
-    let (written, actual) = writer_result?;
-    if received != total || written != total || !actual.eq_ignore_ascii_case(&hash) { return Err("Native download SHA-256 or length mismatch.".into()); }
+    let actual = digest.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if received != total || !actual.eq_ignore_ascii_case(&hash) { return Err("Native download SHA-256 or length mismatch.".into()); }
+    file.flush().map_err(|e| e.to_string())?;
+    file.get_ref().sync_all().map_err(|e| e.to_string())?;
+    drop(file);
     let mut q = model.queue.queue.lock();
     if q.cancelling.contains(&job.id) || q.pausing.contains(&job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
     std::fs::hard_link(&cleanup.0, dest).map_err(|e| format!("Cannot safely publish download: {e}"))?;
     if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
         r.job.progress.bytes = total;
         r.job.progress.transfers = 1;
-        log(&mut r.job, format!("Performance V6: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
+        log(&mut r.job, format!("Performance V6.1: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
         publish(app, &r.job);
     }
     Ok(Some(request.destination.name().to_owned()))
