@@ -1341,7 +1341,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
             r.job.status = Status::Running;
             r.job.progress.total_bytes = total;
             r.job.progress.total_transfers = 1;
-            log(&mut r.job, format!("Performance V6.1: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
+            log(&mut r.job, format!("Performance V6.3: token {token_ms} ms; concurrent headers {metadata_ms} ms; response ready {} ms", start.elapsed().as_millis()));
             publish(app, &r.job);
         }
         model.queue.persist(&mut q)?;
@@ -1352,16 +1352,21 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     let mut last = Instant::now();
     let mut sample_bytes = 0u64;
     let mut smoothed_speed = 0.0f64;
+    let mut cancel_tick = tokio::time::interval(Duration::from_millis(100));
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
-        let chunk = tokio::select! {
-            result = response.chunk() => result.map_err(|_| drive_api::NETWORK)?,
-            _ = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if cancelled(model, job.id) || model.engine.is_shutting_down() { break; }
+        let chunk = {
+            let next = response.chunk();
+            tokio::pin!(next);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_tick.tick() => {
+                        if cancelled(model, job.id) || model.engine.is_shutting_down() { return Err("Transfer cancelled.".into()); }
+                    }
+                    result = &mut next => break result.map_err(|_| drive_api::NETWORK)?,
                 }
-            } => return Err("Transfer cancelled.".into()),
+            }
         };
         let Some(chunk) = chunk else { break };
         if received == 0 {
@@ -1403,7 +1408,7 @@ async fn native_download(model: &Arc<AppState>, app: &AppHandle, settings: &Sett
     if let Some(r) = q.records.iter_mut().find(|r| r.job.id == job.id) {
         r.job.progress.bytes = total;
         r.job.progress.transfers = 1;
-        log(&mut r.job, format!("Performance V6.1: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
+        log(&mut r.job, format!("Performance V6.3: {protocol}; body {body_ms} ms; finalization {} ms; total {} ms; SHA-256 verified", finalize_start.elapsed().as_millis(), start.elapsed().as_millis()));
         publish(app, &r.job);
     }
     Ok(Some(request.destination.name().to_owned()))
